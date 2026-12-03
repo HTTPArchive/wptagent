@@ -454,5 +454,7 @@
     "453": "ElementTiming",
     "454": "ContainerTiming",
     "455": "SameSiteCookieInclusionChangedByCrossSiteRedirectNoInitiator",
-    "456": "DRAFT_GeolocationAccuracyModeApproximate"
+    "456": "DRAFT_GeolocationAccuracyModeApproximate",
+    "457": "DRAFT_InputCheckboxDefaultIndeterminate",
+    "458": "AudioVideoTracks"
 }

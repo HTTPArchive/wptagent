@@ -973,5 +973,6 @@
     "971": "CSSPropertyBorderBottomRadius",
     "972": "CSSPropertyBorderLeftRadius",
     "973": "CSSPropertyBorderRightRadius",
-    "974": "CSSPropertyBorderTopRadius"
+    "974": "CSSPropertyBorderTopRadius",
+    "975": "CSSPropertyAnimationNavigationBehavior"
 }
