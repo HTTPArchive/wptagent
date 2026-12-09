@@ -1492,8 +1492,12 @@ class OptimizationChecks(object):
         self.profile_start('wasm')
         start = monotonic()
         wasm_stats = None
-        if platform.system() == "Linux" and not os.uname()[4].startswith('arm') and platform.architecture()[0] == '64bit':
-            wasm_stats = os.path.abspath(os.path.join(os.path.dirname(__file__), 'support', 'wasm-stats', 'linux', 'wasm-stats'))
+        if platform.system() == "Linux" and platform.architecture()[0] == '64bit':
+            machine = platform.machine().lower()
+            if machine in ('x86_64', 'amd64'):
+                wasm_stats = os.path.abspath(os.path.join(os.path.dirname(__file__), 'support', 'wasm-stats', 'linux', 'wasm-stats'))
+            elif machine in ('aarch64', 'arm64'):
+                wasm_stats = os.path.abspath(os.path.join(os.path.dirname(__file__), 'support', 'wasm-stats', 'linux-arm64', 'wasm-stats'))
         elif platform.system() == 'Darwin':
             wasm_stats = os.path.abspath(os.path.join(os.path.dirname(__file__), 'support', 'wasm-stats', 'osx', 'wasm-stats'))
         if wasm_stats is not None and os.path.exists(wasm_stats):
