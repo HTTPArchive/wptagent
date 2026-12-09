@@ -60,6 +60,7 @@ class DevTools(object):
         self.main_frame = None
         self.response_started = False
         self.is_navigating = False
+        self.navigating_step = False
         self.last_activity = monotonic()
         self.dev_tools_file = None
         self.trace_file = None
@@ -151,6 +152,7 @@ class DevTools(object):
         """Indicate that we are about to start a known-navigation"""
         self.main_frame = None
         self.is_navigating = True
+        self.navigating_step = True
         self.response_started = False
 
     def wait_for_available(self, timeout):
@@ -465,8 +467,8 @@ class DevTools(object):
             return
         self.capturing = False
         self.start_collecting_trace()
-        # Process messages for up to 10 seconds in case we still have some pending async commands
-        self.wait_for_pending_commands(10)
+        # Process messages briefly in case we still have some pending async commands
+        self.wait_for_pending_commands(5)
 
     def stop_recording(self):
         """Stop capturing dev tools, timeline and trace data"""
@@ -544,8 +546,8 @@ class DevTools(object):
                 except Exception:
                     logging.exception('Error stopping devtools')
         self.recording = False
-        # Process messages for up to 10 seconds in case we still have some pending async commands
-        self.wait_for_pending_commands(10)
+        # Process messages briefly in case we still have some pending async commands
+        self.wait_for_pending_commands(2)
         self.flush_pending_messages()
         if self.task['log_data']:
             self.send_command('Security.disable', {})
@@ -607,16 +609,24 @@ class DevTools(object):
     def wait_for_pending_commands(self, timeout):
         """Wait for any queued commands"""
         end_time = monotonic() + timeout
-        while monotonic() < end_time and (len(self.pending_body_requests) or len(self.pending_commands))and not self.must_exit:
+        while monotonic() < end_time and (len(self.pending_body_requests) or len(self.pending_commands)) and not self.must_exit:
             try:
-                self.pump_message()
+                remaining = end_time - monotonic()
+                if remaining <= 0:
+                    break
+                self.pump_message(min(1, remaining))
             except Exception:
                 pass
+        if len(self.pending_body_requests) or len(self.pending_commands):
+            logging.debug('Clearing %d pending body requests and %d pending commands after timeout',
+                          len(self.pending_body_requests), len(self.pending_commands))
+            self.pending_body_requests.clear()
+            self.pending_commands.clear()
 
-    def pump_message(self):
+    def pump_message(self, timeout=1):
         """ Run the message pump """
         try:
-            raw = self.websocket.get_message(1)
+            raw = self.websocket.get_message(timeout)
             try:
                 if raw is not None and len(raw):
                     if raw.find("Timeline.eventRecorded") == -1 and raw.find("Target.dispatchMessageFromTarget") == -1 and raw.find("Target.receivedMessageFromTarget") == -1:
@@ -1118,6 +1128,7 @@ class DevTools(object):
         if self.websocket:
             start_time = monotonic()
             end_time = start_time + self.task['time_limit']
+            no_response_limit = min(40, self.task['time_limit'])
             done = False
             interval = 1
             last_wait_interval = start_time
@@ -1161,6 +1172,13 @@ class DevTools(object):
                         self.task['error'] = "Page Load Timeout"
                         self.task['soft_error'] = True
                         self.task['page_data']['result'] = 99997
+                elif self.navigating_step and not self.response_started and \
+                        self.page_loaded is None and self.wait_for_script is None and \
+                        elapsed_test >= no_response_limit:
+                    logging.debug('Test step timed out waiting for initial response (%0.1fs).', elapsed_test)
+                    done = True
+                    self.task['error'] = "Page Load Timeout"
+                    self.task['page_data']['result'] = 99997
                 elif max_requests > 0 and self.request_count > max_requests:
                     done = True
                     logging.debug("Waiting for page load - max request count reached")
@@ -1189,6 +1207,7 @@ class DevTools(object):
                 logging.debug("Waiting for page load - done")
             elif self.must_exit:
                 logging.debug("Waiting for page load - must_exit")
+        self.navigating_step = False
         self.profile_end('wait_for_page_load')
     
     def grab_screenshot(self, path, png=True, resize=0):
@@ -1277,6 +1296,96 @@ class DevTools(object):
                     'value' in response['result']['result']:
                 ret = response['result']['result']['value']
         return ret
+
+    def execute_js_batch(self, scripts, max_in_flight=6, timeout=30, max_concurrent_script_bytes=1000000):
+        """Run an iterable of (name, script) pairs with bounded CDP pipelining and return {name: value}."""
+        results = {}
+        if self.must_exit or self.main_thread_blocked or not (self.task['error'] is None or self.task['soft_error']):
+            for name, _ in scripts:
+                results[name] = None
+            return results
+        if self.is_webkit or self.default_target is not None or not self.websocket or max_in_flight <= 1:
+            for name, script in scripts:
+                results[name] = None if script is None else self.execute_js(script)
+            return results
+
+        in_flight = {}  # command_id -> (name, deadline)
+
+        def collect_ready():
+            now = monotonic()
+            completed = []
+            for cmd_id, (metric_name, deadline) in list(in_flight.items()):
+                if cmd_id in self.command_responses:
+                    response = self.command_responses.pop(cmd_id)
+                    val = None
+                    if response is not None and 'result' in response and \
+                            'result' in response['result'] and \
+                            'value' in response['result']['result']:
+                        val = response['result']['result']['value']
+                    results[metric_name] = val
+                    completed.append(cmd_id)
+                elif now >= deadline:
+                    logging.debug('Timed out waiting for custom metric %s (cmd %d)', metric_name, cmd_id)
+                    if cmd_id in self.pending_commands:
+                        self.pending_commands.remove(cmd_id)
+                    results[metric_name] = None
+                    completed.append(cmd_id)
+            for cmd_id in completed:
+                del in_flight[cmd_id]
+
+        def drain(target_len):
+            collect_ready()
+            while len(in_flight) > target_len and not self.must_exit:
+                nearest = min(deadline for _, deadline in in_flight.values())
+                wait_sec = max(0.01, min(0.2, nearest - monotonic()))
+                self.pump_message(wait_sec)
+                collect_ready()
+
+        for name, script in scripts:
+            if self.must_exit or self.main_thread_blocked:
+                results[name] = None
+                continue
+            if script is None:
+                results[name] = None
+                continue
+            if len(script) > max_concurrent_script_bytes:
+                drain(0)
+                results[name] = self.execute_js(script)
+                continue
+            drain(max_in_flight - 1)
+            if self.must_exit or self.main_thread_blocked:
+                results[name] = None
+                continue
+            self.command_id += 1
+            cmd_id = int(self.command_id)
+            self.pending_commands.append(cmd_id)
+            msg = {
+                'id': cmd_id,
+                'method': 'Runtime.evaluate',
+                'params': {
+                    'expression': script,
+                    'awaitPromise': True,
+                    'returnByValue': True,
+                    'timeout': int(timeout * 1000)
+                }
+            }
+            try:
+                out = json.dumps(msg)
+                logging.debug("-> %s", out[:1000])
+                self.websocket.send(out)
+                in_flight[cmd_id] = (name, monotonic() + timeout)
+            except Exception as err:
+                logging.exception("Websocket send error: %s", err.__str__())
+                if cmd_id in self.pending_commands:
+                    self.pending_commands.remove(cmd_id)
+                results[name] = None
+
+        drain(0)
+        for cmd_id, (metric_name, _) in list(in_flight.items()):
+            if cmd_id in self.pending_commands:
+                self.pending_commands.remove(cmd_id)
+            results[metric_name] = None
+        return results
 
     def set_execution_context(self, target):
         """ Set the js execution context by matching id, origin or name """

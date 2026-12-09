@@ -346,9 +346,10 @@ class WPTAgent(object):
 
     def should_run_lighthouse(self, task):
         """Return True only if the initial page load succeeded (including custom test_result)."""
-        page_result = task.get('page_result')
-        if page_result not in (None, 0, 99999):
-            return False
+        page_data_result = task['page_data'].get('result') if isinstance(task.get('page_data'), dict) else None
+        for res in (task.get('page_result'), page_data_result):
+            if res not in (None, 0, '0', 99999, '99999'):
+                return False
         if 'dir' in task and 'prefix' in task:
             metrics_file = os.path.join(task['dir'], task['prefix'] + '_metrics.json.gz')
             if os.path.isfile(metrics_file):

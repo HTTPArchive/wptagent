@@ -240,6 +240,16 @@ class DevtoolsBrowser(object):
                                            {"value": True}, wait=True)
             self.devtools.prepare_browser()
 
+    def set_cpu_throttling(self, task, rate, timeout=5):
+        """Set DevTools CPU throttling rate when applicable."""
+        if self.devtools is not None and not self.options.android and not self.is_webkit and \
+                not task['running_lighthouse'] and 'throttle_cpu' in self.job and \
+                self.job['throttle_cpu'] > 1:
+            logging.debug('Setting DevTools CPU Throttle rate: %0.3fx', rate)
+            self.devtools.send_command("Emulation.setCPUThrottlingRate",
+                                       {"rate": rate},
+                                       wait=True, timeout=timeout)
+
     def on_start_recording(self, task):
         """Start recording"""
         if self.must_exit_now:
@@ -257,12 +267,16 @@ class DevtoolsBrowser(object):
             task['page_data']['throttle_cpu_requested'] = self.job['throttle_cpu_requested']
             if self.job['throttle_cpu'] > 1:
                 task['page_data']['throttle_cpu'] = self.job['throttle_cpu']
+                if task.get('current_step', 1) > 1:
+                    self.set_cpu_throttling(task, self.job['throttle_cpu'])
         if self.devtools is not None:
             self.devtools.start_recording()
 
     def on_stop_capture(self, task):
         """Do any quick work to stop things that are capturing data"""
         if self.devtools is not None:
+            # Clear DevTools CPU throttling before DOM snapshot, custom metrics, and Wappalyzer
+            self.set_cpu_throttling(task, 1)
             self.devtools.stop_capture()
 
     def on_stop_recording(self, task):
@@ -659,12 +673,15 @@ class DevtoolsBrowser(object):
         self.start_optimization_checks(task)
         if 'customMetrics' in self.job:
             custom_metrics = {}
-            requests = None
-            dns_info = None
-            bodies = None
-            cookies = None
-            accessibility_tree = None
-            for name in sorted(self.job['customMetrics']):
+            state = {
+                'requests': None,
+                'dns_info': None,
+                'bodies': None,
+                'cookies': None,
+                'accessibility_tree': None
+            }
+
+            def prepare_custom_script(name):
                 logging.debug('Requesting custom metric %s', name)
                 custom_script = unicode(self.job['customMetrics'][name])
                 if custom_script.find('$WPT_TEST_URL') >= 0:
@@ -678,41 +695,41 @@ class DevtoolsBrowser(object):
                     except Exception:
                         logging.exception('Error substituting URL data into custom script')
                 if custom_script.find('$WPT_REQUESTS') >= 0:
-                    if requests is None:
-                        requests = self.get_sorted_requests_json(False)
+                    if state['requests'] is None:
+                        state['requests'] = self.get_sorted_requests_json(False)
                     try:
-                        custom_script = custom_script.replace('$WPT_REQUESTS', requests)
+                        custom_script = custom_script.replace('$WPT_REQUESTS', state['requests'])
                     except Exception:
                         logging.exception('Error substituting request data into custom script')
                 if custom_script.find('$WPT_DNS') >= 0:
-                    if dns_info is None:
+                    if state['dns_info'] is None:
                         if self.devtools is not None:
-                            dns_info = json.dumps(self.devtools.get_dns_info())
+                            state['dns_info'] = json.dumps(self.devtools.get_dns_info())
                         else:
-                            dns_info = "{}"
+                            state['dns_info'] = "{}"
                     try:
-                        custom_script = custom_script.replace('$WPT_DNS', dns_info)
+                        custom_script = custom_script.replace('$WPT_DNS', state['dns_info'])
                     except Exception:
                         logging.exception('Error substituting request data into custom script')
                 if custom_script.find('$WPT_BODIES') >= 0:
-                    if bodies is None:
-                        bodies = self.get_sorted_requests_json(True)
+                    if state['bodies'] is None:
+                        state['bodies'] = self.get_sorted_requests_json(True)
                     try:
-                        custom_script = custom_script.replace('$WPT_BODIES', bodies)
+                        custom_script = custom_script.replace('$WPT_BODIES', state['bodies'])
                     except Exception:
                         logging.exception('Error substituting request data with bodies into custom script')
                 if custom_script.find('$WPT_COOKIES') >= 0:
-                    if cookies is None:
-                        cookies = '[]'
+                    if state['cookies'] is None:
+                        state['cookies'] = '[]'
                         response = self.devtools.send_command("Storage.getCookies", {}, wait=True, timeout=30)
                         if response is not None and 'result' in response and 'cookies' in response['result']:
-                            cookies = json.dumps(response['result']['cookies'])
+                            state['cookies'] = json.dumps(response['result']['cookies'])
                     try:
-                        custom_script = custom_script.replace('$WPT_COOKIES', cookies)
+                        custom_script = custom_script.replace('$WPT_COOKIES', state['cookies'])
                     except Exception:
                         logging.exception('Error substituting request data with cookies into custom script')
                 if custom_script.find('$WPT_ACCESSIBILITY_TREE') >= 0:
-                    if accessibility_tree is None:
+                    if state['accessibility_tree'] is None:
                         try:
                             self.devtools.send_command('Accessibility.enable', {}, wait=True, timeout=30)
                             result = self.devtools.send_command('Accessibility.getFullAXTree', {}, wait=True, timeout=30)
@@ -724,20 +741,44 @@ class DevtoolsBrowser(object):
                                     for node in tree:
                                         if 'backendDOMNodeId' in node:
                                             node['node_info'] = self.find_dom_node_info(dom_tree, node['backendDOMNodeId'])
-                                accessibility_tree = json.dumps(tree)
+                                state['accessibility_tree'] = json.dumps(tree)
                             self.devtools.send_command('Accessibility.disable', {}, wait=True, timeout=30)
                         except Exception:
                             logging.exception('Error processing accessibility tree')
                     try:
-                        custom_script = custom_script.replace('$WPT_ACCESSIBILITY_TREE', accessibility_tree)
+                        custom_script = custom_script.replace('$WPT_ACCESSIBILITY_TREE', state['accessibility_tree'])
                     except Exception:
                         logging.exception('Error substituting request data with bodies into custom script')
-                script = 'var wptCustomMetric = function() {' + custom_script + '};try{wptCustomMetric();}catch(e){};'
+                script = '(function(){try{return (function(){' + custom_script + '\n})();}catch(e){}})()'
                 if len(script) > 100000000:
-                    custom_metrics[name] = None
                     logging.debug('Skipping %s. Script length is %d', name, len(script))
-                else:
-                    custom_metrics[name] = self.devtools.execute_js(script)
+                    return None
+                return script
+
+            sorted_names = sorted(self.job['customMetrics'])
+            can_exec = (self.devtools is not None and
+                        not self.devtools.must_exit and
+                        not self.devtools.main_thread_blocked and
+                        (task['error'] is None or task['soft_error']))
+            if not can_exec:
+                for name in sorted_names:
+                    custom_metrics[name] = None
+            else:
+                serial_names = [n for n in sorted_names if n.startswith('00_')]
+                batch_names = [n for n in sorted_names if not n.startswith('00_')]
+
+                # Run 00_* setup/reset metrics serially first before overlapping the rest
+                for name in serial_names:
+                    script = prepare_custom_script(name)
+                    custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
+
+                if batch_names:
+                    batch_iter = ((name, prepare_custom_script(name)) for name in batch_names)
+                    if hasattr(self.devtools, 'execute_js_batch'):
+                        custom_metrics.update(self.devtools.execute_js_batch(batch_iter, max_in_flight=6))
+                    else:
+                        for name, script in batch_iter:
+                            custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
             path = os.path.join(task['dir'], task['prefix'] + '_metrics.json.gz')
             with gzip.open(path, GZIP_TEXT, self.job.get('gzip_level', 7)) as outfile:
                 outfile.write(json.dumps(custom_metrics))
