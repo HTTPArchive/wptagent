@@ -9,7 +9,6 @@ import os
 import platform
 import subprocess
 import time
-import psutil
 
 
 def main():
@@ -30,6 +29,7 @@ def main():
                 print('OK: Freshly booted ({0:d} seconds)'.format(uptime_seconds))
                 exit(0)
     elif platform.system() == "Windows":
+        import psutil
         uptime_seconds = int(time.time()) - int(psutil.boot_time())
         if uptime_seconds < 3600:
             print('OK: Freshly booted ({0:d} seconds)'.format(uptime_seconds))

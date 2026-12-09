@@ -177,9 +177,9 @@ def pc_name():
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
-            return socket.gethostname() + "-" + s.getsockname()[0]
+            return socket.gethostname().split('.')[0] + "-" + s.getsockname()[0]
     except Exception as e:
         logging.error("Error getting pc_name: ", e)
         
-    return platform.uname()[1]
+    return platform.uname()[1].split('.')[0]
 

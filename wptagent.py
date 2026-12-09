@@ -48,7 +48,7 @@ class WPTAgent(object):
         self.beanstalk = None
         self.task = None
         self.xvfb = None
-        self.hostname = socket.gethostname()
+        self.hostname = socket.gethostname().split('.')[0]
         self.root_path = os.path.abspath(os.path.dirname(__file__))
         self.cache = AgentCache()
         self.wpt = WebPageTest(options, os.path.join(self.root_path, "work"))
