@@ -224,13 +224,14 @@ class WebPageTest(object):
         if not self.options.android and not self.options.iOS:
             import hashlib
             logging.debug('Starting CPU benchmark')
-            hash_val = hashlib.sha256()
+            hash_val = hashlib.md5()
             with open(__file__, 'rb') as f_in:
                 hash_data = f_in.read(4096)
             start = monotonic()
-            # 106k iterations takes ~1 second on the reference machine
+            # 163k iterations of MD5 takes ~1 second on the reference machine
+            # (calibrated to match the original non-hardware-accelerated 106k SHA-256 baseline)
             iteration = 0
-            while iteration < 106000:
+            while iteration < 163000:
                 hash_val.update(hash_data)
                 iteration += 1
             elapsed = monotonic() - start
@@ -241,7 +242,7 @@ class WebPageTest(object):
             # Get the median scale value from the last 9 benchmarks on this machine
             try:
                 cpu_scale = []
-                scale_file = os.path.join(self.persistent_dir, 'cpu_scale.json')
+                scale_file = os.path.join(self.persistent_dir, 'cpu_scale_v2.json')
                 if os.path.isfile(scale_file):
                     with open(scale_file, 'r') as f_in:
                         cpu_scale = json.load(f_in)
