@@ -1016,39 +1016,16 @@ class ProcessTest(object):
                 with gzip.open(har_file, GZIP_TEXT, 7) as f:
                     json.dump(har, f)
 
-            # Upload the HAR to GCS for "successful" tests
-            uploaded = True
-            """
+            # Determine whether to upload to BigQuery (GCS HAR upload is disabled,
+            # but BigQuery still derives crawl date and client from the gcs_har_upload path)
             needs_upload = self.job['success']
             if not needs_upload and 'metadata' in self.job and 'retry_count' in self.job['metadata'] and self.job['metadata']['retry_count'] >= 2:
                 needs_upload = True
-            if 'gcs_har_upload' in self.job and \
-                    'bucket' in self.job['gcs_har_upload'] and \
-                    'path' in self.job['gcs_har_upload'] and \
-                    os.path.exists(har_file) and \
-                    needs_upload:
-                try:
-                    from google.cloud import storage
-                    from google.api_core.exceptions import PreconditionFailed
-                    client = storage.Client()
-                    bucket = client.get_bucket(self.job['gcs_har_upload']['bucket'])
-                    prefix = '' if self.prefix == '1' else '_' + self.prefix
-                    gcs_path = os.path.join(self.job['gcs_har_upload']['path'], self.task['id'] + prefix + '.har.gz')
-                    har_filename = gcs_path
-                    blob = bucket.blob(gcs_path)
-                    try:
-                        blob.upload_from_filename(filename=har_file, if_generation_match=0)
-                        uploaded = True
-                        logging.debug('Uploaded HAR to gs://%s/%s', self.job['gcs_har_upload']['bucket'], gcs_path)
-                    except PreconditionFailed:
-                        logging.debug("HAR already exists, not uploading: gs://%s/%s", self.job['gcs_har_upload']['bucket'], gcs_path)
-                except Exception:
-                    logging.exception('Error uploading HAR to Cloud Storage')
-            else:
-                logging.debug("Not uploading HAR")
-            """
-            
-            if uploaded:
+            if 'gcs_har_upload' in self.job and 'path' in self.job['gcs_har_upload']:
+                prefix = '' if self.prefix == '1' else '_' + self.prefix
+                har_filename = os.path.join(self.job['gcs_har_upload']['path'], self.task['id'] + prefix + '.har.gz')
+
+            if needs_upload:
                 if self.job['success'] and 'bq_datastore' in self.job:
                     self.upload_bigquery(har, har_filename, self.job['bq_datastore'])
                 elif 'bq_datastore_failures' in self.job:

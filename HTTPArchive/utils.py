@@ -237,7 +237,7 @@ def crawl_date(dir_name):
         date = dateutil.parser.parse(dir_name.split("/")[-1].split("-")[1].replace("_", " "))
     except Exception:
         from datetime import datetime, timezone
-        date = dateutil.parser.parse(datetime.now(tz=timezone.utc).strftime("%y%m%d"))
+        date = dateutil.parser.parse(datetime.now(tz=timezone.utc).strftime("%Y-%m-%d"))
     return date
 
 def clamp_integer(n):

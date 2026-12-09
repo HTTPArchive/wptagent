@@ -2109,12 +2109,13 @@ class DevToolsClient(WebSocketClient):
                         self.messages.put('{"method":"got_message"}')
                         logging.debug('Processed %d trace events', self.processed_event_count)
                         self.processed_event_count = 0
-                elif self.trace_file is not None and compare.find('"Tracing.tracingComplete') > -1:
+                elif self.path_base is not None and compare.find('"Tracing.tracingComplete') > -1:
                     if self.processed_event_count:
                         logging.debug('Processed %d trace events', self.processed_event_count)
-                    self.trace_file.write("\n]}")
-                    self.trace_file.close()
-                    self.trace_file = None
+                    if self.trace_file is not None:
+                        self.trace_file.write("\n]}")
+                        self.trace_file.close()
+                        self.trace_file = None
                     self.trace_done = True
                 if message is not None:
                     self.messages.put(message)
