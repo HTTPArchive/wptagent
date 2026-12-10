@@ -23,10 +23,28 @@ if (sys.version_info >= (3, 0)):
     GZIP_TEXT = 'wt'
 else:
     GZIP_TEXT = 'w'
+def _in_virtualenv():
+    """Check if running inside a Python virtualenv"""
+    return bool(os.environ.get('VIRTUAL_ENV') or
+                sys.prefix != getattr(sys, 'base_prefix', sys.prefix) or
+                hasattr(sys, 'real_prefix'))
+
 try:
     import ujson as json
 except BaseException:
-    import json
+    if sys.version_info >= (3, 0) and _in_virtualenv():
+        try:
+            subprocess.call([sys.executable, '-m', 'pip', 'install',
+                             '--no-cache-dir', '-q', 'ujson'],
+                            timeout=60)
+            import importlib
+            importlib.invalidate_caches()
+        except Exception:
+            pass
+    try:
+        import ujson as json
+    except BaseException:
+        import json
 
 class WPTAgent(object):
     """Main agent workflow"""
@@ -508,18 +526,31 @@ class WPTAgent(object):
             ret = True
         except ImportError:
             pass
-        if not ret and sys.version_info < (3, 0):
-            from internal.os_util import run_elevated
-            logging.debug('Trying to install %s...', module_name)
-            subprocess.call([sys.executable, '-m', 'pip', 'uninstall', '-y', module_name])
-            run_elevated(sys.executable, '-m pip uninstall -y {0}'.format(module_name))
-            subprocess.call([sys.executable, '-m', 'pip', 'install', module_name])
-            run_elevated(sys.executable, '-m pip install {0}'.format(module_name))
-            try:
-                __import__(module)
-                ret = True
-            except ImportError:
-                pass
+        if not ret:
+            if sys.version_info < (3, 0):
+                from internal.os_util import run_elevated
+                logging.debug('Trying to install %s...', module_name)
+                subprocess.call([sys.executable, '-m', 'pip', 'uninstall', '-y', module_name])
+                run_elevated(sys.executable, '-m pip uninstall -y {0}'.format(module_name))
+                subprocess.call([sys.executable, '-m', 'pip', 'install', module_name])
+                run_elevated(sys.executable, '-m pip install {0}'.format(module_name))
+                try:
+                    __import__(module)
+                    ret = True
+                except ImportError:
+                    pass
+            elif _in_virtualenv():
+                logging.debug('Trying to install %s...', module_name)
+                try:
+                    subprocess.call([sys.executable, '-m', 'pip', 'install',
+                                     '--no-cache-dir', '-q', module_name],
+                                    timeout=60)
+                    import importlib
+                    importlib.invalidate_caches()
+                    __import__(module)
+                    ret = True
+                except Exception:
+                    pass
         if not ret:
             if (sys.version_info >= (3, 0)):
                 logging.error("Missing {0} module. Please run 'pip3 install {1}'".format(module, module_name))
@@ -558,6 +589,7 @@ class WPTAgent(object):
             ret = self.requires('selenium')
 
         # Optional imports
+        self.requires('ujson')
         self.requires('fontTools', 'fonttools')
         self.requires('pytz')
         self.requires('tzlocal')

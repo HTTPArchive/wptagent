@@ -6,6 +6,7 @@
 """Run the various optimization checks"""
 import binascii
 import gzip
+import io
 import logging
 import multiprocessing
 import os
@@ -813,8 +814,8 @@ class OptimizationChecks(object):
         """Recursively check a CNAME chain"""
         from dns import exception as dns_exception, resolver, reversename
         dns_resolver = resolver.Resolver()
-        dns_resolver.timeout = 5
-        dns_resolver.lifetime = 5
+        dns_resolver.timeout = 1.5
+        dns_resolver.lifetime = 2
         provider = self.check_cdn_name(domain)
         # First do a CNAME check
         if provider is None:
@@ -1003,6 +1004,165 @@ class OptimizationChecks(object):
             parts = [p.strip('"') for p in parts]
         return parts
 
+    def _get_im_env(self):
+        """Return an environment dict that caps ImageMagick OpenMP threads to 1"""
+        env = os.environ.copy()
+        env['MAGICK_THREAD_LIMIT'] = '1'
+        return env
+
+    def _parse_magick_json(self, magick_str):
+        """Parse ImageMagick json:- output into a list of entry dicts"""
+        if not magick_str:
+            return []
+        try:
+            magick = json.loads(magick_str)
+        except Exception:
+            # Fix issues with imagemagick's json output
+            fixed = magick_str.strip()
+            fixed = fixed.replace('}\n{', '},\n{').replace('}\r\n{', '},\r\n{')
+            fixed = re.sub(r"([\"\w])(\r?\n\s+\")", r"\1,\2", fixed)
+            if not fixed.startswith('['):
+                fixed = '[' + fixed + ']'
+            magick = json.loads(fixed)
+        if isinstance(magick, dict):
+            return [magick]
+        if isinstance(magick, list):
+            return magick
+        return []
+
+    def _clean_magick_image(self, image):
+        """Strip volatile/bloated fields from an ImageMagick image dict"""
+        if not isinstance(image, dict):
+            return None
+        cleaned = dict(image)
+        for key in ('name', 'artifacts', 'colormap', 'version'):
+            if key in cleaned:
+                del cleaned[key]
+        return cleaned
+
+    def _run_magick_single(self, im_convert, path, im_env):
+        """Run ImageMagick -ping json:- on a single image file"""
+        try:
+            proc = subprocess.Popen(
+                im_convert + ['-ping', path + '[0]', 'json:-'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=im_env)
+            out, _ = proc.communicate()
+            if out:
+                if isinstance(out, bytes):
+                    out = out.decode('utf-8', errors='replace')
+                magick = self._parse_magick_json(out)
+                if magick and isinstance(magick[0], dict) and 'image' in magick[0]:
+                    image = self._clean_magick_image(magick[0]['image'])
+                    if image is not None:
+                        if len(magick) > 1:
+                            image['FrameCount'] = len(magick)
+                        return image
+        except Exception:
+            pass
+        return None
+
+    def _run_magick_batch(self, paths):
+        """Run ImageMagick -ping json:- in batches and return {abspath: image_dict}"""
+        results = {}
+        if not paths:
+            return results
+        im_convert = self._get_im_convert_cmd()
+        im_env = self._get_im_env()
+        chunk_size = 25
+        for i in range(0, len(paths), chunk_size):
+            chunk = paths[i:i + chunk_size]
+            chunk_set = set(chunk)
+            base_counts = {}
+            for path in chunk:
+                base = os.path.basename(path)
+                base_counts[base] = base_counts.get(base, 0) + 1
+            unique_basenames = {os.path.basename(p): p for p in chunk
+                                if base_counts.get(os.path.basename(p)) == 1}
+            try:
+                cmd = im_convert + ['-ping'] + [p + '[0]' for p in chunk] + ['json:-']
+                proc = subprocess.Popen(cmd,
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE,
+                                        env=im_env)
+                out, _ = proc.communicate()
+                if out:
+                    if isinstance(out, bytes):
+                        out = out.decode('utf-8', errors='replace')
+                    entries = self._parse_magick_json(out)
+                    matched_counts = {}
+                    for entry in entries:
+                        if not isinstance(entry, dict) or not isinstance(entry.get('image'), dict):
+                            continue
+                        img = entry['image']
+                        matched = None
+                        name = img.get('name')
+                        if name:
+                            clean_name = re.sub(r'\[\d+\]$', '', name)
+                            if clean_name in chunk_set:
+                                matched = clean_name
+                            else:
+                                abs_name = os.path.abspath(clean_name)
+                                if abs_name in chunk_set:
+                                    matched = abs_name
+                        if matched is None:
+                            base_name = img.get('baseName')
+                            if base_name and base_name in unique_basenames:
+                                matched = unique_basenames[base_name]
+                        if matched is not None:
+                            matched_counts[matched] = matched_counts.get(matched, 0) + 1
+                            if matched not in results:
+                                cleaned = self._clean_magick_image(img)
+                                if cleaned is not None:
+                                    results[matched] = cleaned
+                            elif matched_counts[matched] > 1:
+                                results[matched]['FrameCount'] = matched_counts[matched]
+            except OSError:
+                # ImageMagick is not installed
+                return results
+            except Exception:
+                pass
+            missing = [p for p in chunk if p not in results]
+            if missing and len(chunk) > 1:
+                for path in missing:
+                    image = self._run_magick_single(im_convert, path, im_env)
+                    if image is not None:
+                        results[path] = image
+        return results
+
+    def _compress_jpeg_target_size(self, body_path, im_convert, im_env):
+        """Re-encode JPEG as stripped progressive Q85 and return target byte size"""
+        try:
+            from PIL import Image
+            with Image.open(body_path) as img:
+                if img.mode not in ('RGB', 'L', 'CMYK'):
+                    img = img.convert('RGB')
+                buf = io.BytesIO()
+                img.save(buf, format='JPEG', quality=85, progressive=True)
+                size = buf.tell()
+                if size > 0:
+                    return size
+        except Exception:
+            pass
+        # Fallback to ImageMagick for truncated/unusual JPEGs Pillow refuses
+        jpeg_file = body_path + '.jpg'
+        try:
+            subprocess.call(
+                im_convert + ['-define', 'jpeg:dct-method=fast', body_path,
+                              '-strip', '-interlace', 'Plane', '-quality', '85',
+                              jpeg_file],
+                env=im_env)
+            if os.path.isfile(jpeg_file):
+                return os.path.getsize(jpeg_file)
+        finally:
+            if os.path.isfile(jpeg_file):
+                try:
+                    os.remove(jpeg_file)
+                except Exception:
+                    pass
+        return None
+
     def _clean_exiftool_entry(self, metadata):
         """Strip volatile filesystem fields from an exiftool metadata dict"""
         if not isinstance(metadata, dict):
@@ -1150,7 +1310,7 @@ class OptimizationChecks(object):
         start = monotonic()
         image_types = {'jpeg', 'png', 'gif', 'webp', 'avif', 'jxl'}
         image_items = []
-        exif_paths = []
+        batch_paths = []
         seen_paths = set()
         for request_id in self.requests:
             request = self.requests[request_id]
@@ -1173,14 +1333,22 @@ class OptimizationChecks(object):
                         abs_path = os.path.abspath(request['body'])
                         if abs_path not in seen_paths:
                             seen_paths.add(abs_path)
-                            exif_paths.append(abs_path)
-        self.exiftool_metadata = self._run_exiftool_batch(exif_paths)
+                            batch_paths.append(abs_path)
+        self.exiftool_metadata = {}
+        self.magick_metadata = {}
+        if batch_paths:
+            def _run_magick():
+                self.magick_metadata = self._run_magick_batch(batch_paths)
+            magick_thread = threading.Thread(target=_run_magick)
+            magick_thread.start()
+            self.exiftool_metadata = self._run_exiftool_batch(batch_paths)
+            magick_thread.join()
         count = len(image_items)
         if count > 0:
             for item in image_items:
                 self.image_queue.put(item)
             threads = []
-            max_workers = max(4, multiprocessing.cpu_count() or 4)
+            max_workers = max(1, multiprocessing.cpu_count() or 2)
             thread_count = min(count, max_workers)
             for _ in range(thread_count):
                 self.image_queue.put(None)
@@ -1236,54 +1404,32 @@ class OptimizationChecks(object):
                         if hasattr(self, 'exiftool_metadata') and abs_body in self.exiftool_metadata:
                             check['info']['metadata'] = self.exiftool_metadata[abs_body]
                             cache_entry['metadata'] = self.exiftool_metadata[abs_body]
-                    # Use imagemagick to convert metadata to json
+                    # Use batched ImageMagick -ping metadata if available
                     im_convert = self._get_im_convert_cmd()
+                    im_env = self._get_im_env()
                     if 'magick' in cache_entry:
                         check['info']['magick'] = cache_entry['magick']
                     elif cached_entry is None:
-                        try:
-                            magick_str = subprocess.check_output(
-                                im_convert + [request['body'] + '[0]', 'json:-'],
-                                stderr=subprocess.PIPE,
-                                encoding='UTF-8')
-                            try:
-                                magick = json.loads(magick_str)
-                            except Exception:
-                                # Fix issues with imagemagick's json output
-                                magick_str = magick_str.replace('}\n{', '},\n{')
-                                magick_str = re.sub(r"([\"\w])(\n\s+\")", r"\1,\2", magick_str)
-                                magick_str = '[' + magick_str + ']'
-                                magick = json.loads(magick_str)
-                            if magick and 'image' in magick[0]:
-                                image = magick[0]['image']
-                                if len(magick) > 1:
-                                    image['FrameCount'] = len(magick)
-                                remove = ['name', 'artifacts', 'colormap', 'version']
-                                for key in remove:
-                                    if key in image:
-                                        del image[key]
+                        abs_body = os.path.abspath(request['body'])
+                        if hasattr(self, 'magick_metadata') and self.magick_metadata is not None:
+                            if abs_body in self.magick_metadata:
+                                check['info']['magick'] = self.magick_metadata[abs_body]
+                                cache_entry['magick'] = self.magick_metadata[abs_body]
+                        else:
+                            image = self._run_magick_single(im_convert, abs_body, im_env)
+                            if image is not None:
                                 check['info']['magick'] = image
                                 cache_entry['magick'] = image
-                        except Exception:
-                            pass
                     # Extract format-specific data
                     if sniff_type == 'jpeg':
                         if content_length < 1400:
                             check['score'] = 100
                         else:
                             # Compress it as a quality 85 stripped progressive image and compare
-                            jpeg_file = request['body'] + '.jpg'
-                            subprocess.call(
-                                im_convert + ['-define', 'jpeg:dct-method=fast', request['body'],
-                                              '-strip', '-interlace', 'Plane', '-quality', '85',
-                                              jpeg_file])
-                            if os.path.isfile(jpeg_file):
-                                target_size = os.path.getsize(jpeg_file)
+                            target_size = self._compress_jpeg_target_size(
+                                request['body'], im_convert, im_env)
+                            if target_size is not None:
                                 cache_entry['jpeg_target_size'] = target_size
-                                try:
-                                    os.remove(jpeg_file)
-                                except Exception:
-                                    pass
                                 delta = content_length - target_size
                                 # Only count it if there is at least 1 packet savings
                                 if target_size > 0 and delta > 1400:
@@ -1341,6 +1487,7 @@ class OptimizationChecks(object):
                             check['score'] = 100
                         else:
                             is_animated = False
+                            target_size = None
                             from PIL import Image
                             with Image.open(request['body']) as gif:
                                 try:
@@ -1349,21 +1496,36 @@ class OptimizationChecks(object):
                                     is_animated = False
                                 else:
                                     is_animated = True
+                                if not is_animated:
+                                    try:
+                                        buf = io.BytesIO()
+                                        gif.save(buf, format='PNG')
+                                        size = buf.tell()
+                                        if size > 0:
+                                            target_size = size
+                                    except Exception:
+                                        target_size = None
                             check['info']['animated'] = is_animated
                             cache_entry['gif_animated'] = is_animated
                             if is_animated:
                                 check['score'] = 100
                             else:
-                                # Convert it to a PNG
-                                png_file = request['body'] + '.png'
-                                subprocess.call(im_convert + [request['body'], png_file])
-                                if os.path.isfile(png_file):
-                                    target_size = os.path.getsize(png_file)
-                                    cache_entry['gif_target_size'] = target_size
+                                # Fallback to ImageMagick if Pillow PNG conversion failed
+                                if target_size is None:
+                                    png_file = request['body'] + '.png'
                                     try:
-                                        os.remove(png_file)
-                                    except Exception:
-                                        pass
+                                        subprocess.call(im_convert + [request['body'], png_file],
+                                                        env=im_env)
+                                        if os.path.isfile(png_file):
+                                            target_size = os.path.getsize(png_file)
+                                    finally:
+                                        if os.path.isfile(png_file):
+                                            try:
+                                                os.remove(png_file)
+                                            except Exception:
+                                                pass
+                                if target_size is not None:
+                                    cache_entry['gif_target_size'] = target_size
                                     delta = content_length - target_size
                                     # Only count it if there is at least 1 packet savings
                                     if target_size > 0 and delta > 1400:
@@ -1414,40 +1576,49 @@ class OptimizationChecks(object):
                                 with open(request['body'], 'rb') as f_in:
                                     request['response_body'] = f_in.read()
                             body = request['response_body']
-                            content_length = len(request['response_body'])
+                            content_length = len(body)
                             pos = 0
                             try:
+                                is_bytes_int = isinstance(body[0], int) if content_length else True
                                 while pos < content_length:
-                                    block = struct.unpack('B', body[pos: pos + 1])[0]
+                                    block = body[pos] if is_bytes_int else ord(body[pos])
                                     pos += 1
                                     if block != 0xff:
                                         break
-                                    block = struct.unpack('B', body[pos: pos + 1])[0]
+                                    if pos >= content_length:
+                                        break
+                                    block = body[pos] if is_bytes_int else ord(body[pos])
                                     pos += 1
-                                    while block == 0xff:
-                                        block = struct.unpack('B', body[pos: pos + 1])[0]
+                                    while block == 0xff and pos < content_length:
+                                        block = body[pos] if is_bytes_int else ord(body[pos])
                                         pos += 1
-                                    if block == 0x01 or (block >= 0xd0 and block <= 0xd9):
+                                    if block == 0xff:
+                                        break
+                                    if block == 0x01 or (0xd0 <= block <= 0xd9):
                                         continue
                                     elif block == 0xda:  # Image data
                                         check['scan_count'] += 1
-                                        # Seek to the next non-padded 0xff to find the next marker
-                                        found = False
-                                        while not found and pos < content_length:
-                                            value = struct.unpack('B', body[pos: pos + 1])[0]
-                                            pos += 1
-                                            if value == 0xff:
-                                                value = struct.unpack('B', body[pos: pos + 1])[0]
-                                                pos += 1
-                                                if value != 0x00:
-                                                    found = True
-                                                    pos -= 2
+                                        # Seek to the next non-stuffed 0xff marker using C-level find
+                                        while pos < content_length:
+                                            idx = body.find(b'\xff', pos)
+                                            if idx == -1 or idx + 1 >= content_length:
+                                                pos = content_length
+                                                break
+                                            nxt = body[idx + 1] if is_bytes_int else ord(body[idx + 1])
+                                            if nxt == 0x00:
+                                                pos = idx + 2
+                                            else:
+                                                pos = idx
+                                                break
                                     else:
-                                        chunk = body[pos: pos + 2]
-                                        block_size = struct.unpack('2B', chunk)
-                                        pos += 2
-                                        block_size = block_size[0] * 256 + block_size[1] - 2
-                                        pos += block_size
+                                        if pos + 2 > content_length:
+                                            break
+                                        b0 = body[pos] if is_bytes_int else ord(body[pos])
+                                        b1 = body[pos + 1] if is_bytes_int else ord(body[pos + 1])
+                                        block_size = (b0 << 8) + b1 - 2
+                                        if block_size < 0:
+                                            break
+                                        pos += 2 + block_size
                             except Exception:
                                 logging.exception('Error scanning JPEG')
                         if self.cache is not None and body_hash is not None:
