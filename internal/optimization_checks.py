@@ -996,6 +996,39 @@ class OptimizationChecks(object):
         self.gzip_time = monotonic() - start
         self.profile_end('gzip')
 
+    _IM_FIELD_SEP = '\x1f'
+    _IM_PROPS_SEP = '\x1d'
+    _IM_REC_SEP = '\x1e'
+    # Strictly header-only escapes verified in ImageMagick property.c (zero pixel scans)
+    _IM_IDENTIFY_FORMAT = (
+        _IM_FIELD_SEP.join([
+            '%M',              # 0: magick_filename
+            '%f',              # 1: baseName
+            '%m',              # 2: format
+            '%[mime:type]',    # 3: mimeType
+            '%w',              # 4: width
+            '%h',              # 5: height
+            '%W',              # 6: page width
+            '%H',              # 7: page height
+            '%X',              # 8: page x offset
+            '%Y',              # 9: page y offset
+            '%[resolution.x]', # 10: resolution x
+            '%[resolution.y]', # 11: resolution y
+            '%U',              # 12: units
+            '%r',              # 13: storage class / colorspace / alpha
+            '%[colorspace]',   # 14: colorspace
+            '%z',              # 15: depth / baseDepth
+            '%C',              # 16: compression
+            '%[quality]',      # 17: quality (0 if undefined)
+            '%[orientation]',  # 18: orientation
+            '%[interlace]',    # 19: interlace
+            '%[gamma]',        # 20: gamma
+            '%D',              # 21: dispose
+            '%B',              # 22: filesize bytes
+            '%[profiles]',     # 23: comma-separated profile names
+        ]) + _IM_PROPS_SEP + '%[*]' + _IM_REC_SEP
+    )
+
     def _get_im_convert_cmd(self):
         """Split the configured ImageMagick convert command into an argv list"""
         cmd_str = self.job['image_magick']['convert']
@@ -1004,47 +1037,152 @@ class OptimizationChecks(object):
             parts = [p.strip('"') for p in parts]
         return parts
 
+    def _get_im_identify_cmd(self):
+        """Return the ImageMagick identify command as an argv list"""
+        im_cfg = self.job.get('image_magick', {}) if isinstance(self.job, dict) else {}
+        if 'identify' in im_cfg and im_cfg['identify']:
+            parts = shlex.split(im_cfg['identify'], posix=(platform.system() != 'Windows'))
+            if platform.system() == 'Windows':
+                parts = [p.strip('"') for p in parts]
+            return parts
+        parts = self._get_im_convert_cmd()
+        if parts:
+            base = os.path.basename(parts[-1]).lower()
+            if base in ('magick', 'magick.exe'):
+                return parts + ['identify']
+            if base in ('convert', 'convert.exe'):
+                dirname = os.path.dirname(parts[-1])
+                ident = 'identify.exe' if base.endswith('.exe') else 'identify'
+                return parts[:-1] + [os.path.join(dirname, ident) if dirname else ident]
+        return ['identify']
+
     def _get_im_env(self):
         """Return an environment dict that caps ImageMagick OpenMP threads to 1"""
         env = os.environ.copy()
         env['MAGICK_THREAD_LIMIT'] = '1'
         return env
 
-    def _parse_magick_json(self, magick_str):
-        """Parse ImageMagick json:- output into a list of entry dicts"""
-        if not magick_str:
-            return []
+    def _parse_im_int(self, val):
         try:
-            magick = json.loads(magick_str)
+            return int(float(val))
         except Exception:
-            # Fix issues with imagemagick's json output
-            fixed = magick_str.strip()
-            fixed = fixed.replace('}\n{', '},\n{').replace('}\r\n{', '},\r\n{')
-            fixed = re.sub(r"([\"\w])(\r?\n\s+\")", r"\1,\2", fixed)
-            if not fixed.startswith('['):
-                fixed = '[' + fixed + ']'
-            magick = json.loads(fixed)
-        if isinstance(magick, dict):
-            return [magick]
-        if isinstance(magick, list):
-            return magick
-        return []
-
-    def _clean_magick_image(self, image):
-        """Strip volatile/bloated fields from an ImageMagick image dict"""
-        if not isinstance(image, dict):
             return None
-        cleaned = dict(image)
-        for key in ('name', 'artifacts', 'colormap', 'version'):
-            if key in cleaned:
-                del cleaned[key]
-        return cleaned
 
-    def _run_magick_single(self, im_convert, path, im_env):
-        """Run ImageMagick -ping json:- on a single image file"""
+    def _parse_im_num(self, val):
         try:
+            num = float(val)
+            return int(num) if num.is_integer() else num
+        except Exception:
+            return None
+
+    def _parse_identify_output(self, out):
+        """Parse delimited `identify -format ... -ping` output into [(name, base_name, image_dict)]"""
+        parsed = []
+        if not out:
+            return parsed
+        for record in out.split(self._IM_REC_SEP):
+            if not record or self._IM_FIELD_SEP not in record:
+                continue
+            header_part, _, props_part = record.partition(self._IM_PROPS_SEP)
+            fields = header_part.split(self._IM_FIELD_SEP)
+            if len(fields) < 24:
+                continue
+            name = fields[0].lstrip('\r\n')
+            base_name = fields[1]
+            fmt = fields[2]
+            mime_type = fields[3]
+            width = self._parse_im_int(fields[4])
+            height = self._parse_im_int(fields[5])
+            page_w = self._parse_im_int(fields[6])
+            page_h = self._parse_im_int(fields[7])
+            page_x = self._parse_im_int(fields[8]) or 0
+            page_y = self._parse_im_int(fields[9]) or 0
+            res_x = self._parse_im_num(fields[10])
+            res_y = self._parse_im_num(fields[11])
+            units = fields[12]
+            raw_class = fields[13]
+            colorspace = fields[14]
+            depth = self._parse_im_int(fields[15])
+            compression = fields[16]
+            quality = self._parse_im_int(fields[17])
+            orientation = fields[18]
+            interlace = fields[19]
+            gamma = self._parse_im_num(fields[20])
+            dispose = fields[21]
+            filesize = self._parse_im_int(fields[22])
+            profiles_raw = fields[23]
+
+            image = {}
+            if base_name:
+                image['baseName'] = base_name
+            if fmt:
+                image['format'] = fmt
+            if mime_type:
+                image['mimeType'] = mime_type
+            if raw_class:
+                cls_tok = raw_class.split()[0]
+                if cls_tok:
+                    image['class'] = cls_tok
+            if width is not None and height is not None:
+                image['geometry'] = {'width': width, 'height': height, 'x': 0, 'y': 0}
+                image['pixels'] = width * height
+            if page_w and page_h:
+                image['pageGeometry'] = {'width': page_w, 'height': page_h, 'x': page_x, 'y': page_y}
+            if res_x and res_y:
+                image['resolution'] = {'x': res_x, 'y': res_y}
+            if units:
+                image['units'] = units
+            if colorspace:
+                image['colorspace'] = colorspace
+            if depth is not None and depth > 0:
+                image['depth'] = depth
+                image['baseDepth'] = depth
+            if compression:
+                image['compression'] = compression
+            if quality is not None and quality > 0:
+                image['quality'] = quality
+            if orientation:
+                image['orientation'] = orientation
+            if interlace:
+                image['interlace'] = interlace
+            if gamma is not None and gamma > 0:
+                image['gamma'] = gamma
+            if dispose:
+                image['dispose'] = dispose
+            if filesize is not None and filesize > 0:
+                image['filesize'] = '{0:d}B'.format(filesize)
+            if profiles_raw:
+                profiles = {}
+                for prof in profiles_raw.split(','):
+                    prof = prof.strip()
+                    if prof:
+                        profiles[prof] = {}
+                if profiles:
+                    image['profiles'] = profiles
+            if props_part:
+                props = {}
+                last_key = None
+                for line in props_part.splitlines():
+                    if not line:
+                        continue
+                    key, sep, val = line.partition('=')
+                    if sep and key and not key[0].isspace():
+                        props[key] = val
+                        last_key = key
+                    elif last_key is not None:
+                        props[last_key] += '\n' + line
+                if props:
+                    image['properties'] = props
+            if image:
+                parsed.append((name, base_name, image))
+        return parsed
+
+    def _run_magick_single(self, im_identify, path, im_env):
+        """Run ImageMagick `identify -format ... -ping` on a single image file"""
+        try:
+            # Note: -ping MUST follow -format because -format resets ping to false in identify.c
             proc = subprocess.Popen(
-                im_convert + ['-ping', path + '[0]', 'json:-'],
+                im_identify + ['-quiet', '-format', self._IM_IDENTIFY_FORMAT, '-ping', path + '[0]'],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=im_env)
@@ -1052,83 +1190,86 @@ class OptimizationChecks(object):
             if out:
                 if isinstance(out, bytes):
                     out = out.decode('utf-8', errors='replace')
-                magick = self._parse_magick_json(out)
-                if magick and isinstance(magick[0], dict) and 'image' in magick[0]:
-                    image = self._clean_magick_image(magick[0]['image'])
-                    if image is not None:
-                        if len(magick) > 1:
-                            image['FrameCount'] = len(magick)
-                        return image
+                entries = self._parse_identify_output(out)
+                if entries:
+                    image = entries[0][2]
+                    if len(entries) > 1:
+                        image['FrameCount'] = len(entries)
+                    return image
         except Exception:
             pass
         return None
 
+    def _run_magick_chunk(self, im_identify, chunk, unique_basenames, im_env, results):
+        """Run one `identify -quiet -format ... -ping` batch and merge matched entries into results.
+        Returns True if the command ran, or None on OSError (ImageMagick missing)."""
+        chunk_set = set(chunk)
+        try:
+            # Note: -ping MUST follow -format because -format resets ping to false in identify.c
+            cmd = (im_identify + ['-quiet', '-format', self._IM_IDENTIFY_FORMAT, '-ping'] +
+                   [p + '[0]' for p in chunk])
+            proc = subprocess.Popen(cmd,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    env=im_env)
+            out, _ = proc.communicate()
+            if out:
+                if isinstance(out, bytes):
+                    out = out.decode('utf-8', errors='replace')
+                entries = self._parse_identify_output(out)
+                matched_counts = {}
+                for name, base_name, image in entries:
+                    matched = None
+                    if name:
+                        clean_name = re.sub(r'\[\d+\]$', '', name)
+                        if clean_name in chunk_set:
+                            matched = clean_name
+                        else:
+                            abs_name = os.path.abspath(clean_name)
+                            if abs_name in chunk_set:
+                                matched = abs_name
+                    if matched is None and base_name and base_name in unique_basenames:
+                        matched = unique_basenames[base_name]
+                    if matched is not None:
+                        matched_counts[matched] = matched_counts.get(matched, 0) + 1
+                        if matched not in results:
+                            results[matched] = image
+                        elif matched_counts[matched] > 1:
+                            results[matched]['FrameCount'] = matched_counts[matched]
+            return True
+        except OSError:
+            return None
+        except Exception:
+            return False
+
     def _run_magick_batch(self, paths):
-        """Run ImageMagick -ping json:- in batches and return {abspath: image_dict}"""
+        """Run ImageMagick `identify -format ... -ping` in batches and return {abspath: image_dict}"""
         results = {}
         if not paths:
             return results
-        im_convert = self._get_im_convert_cmd()
+        im_identify = self._get_im_identify_cmd()
         im_env = self._get_im_env()
-        chunk_size = 25
+        chunk_size = 50
         for i in range(0, len(paths), chunk_size):
             chunk = paths[i:i + chunk_size]
-            chunk_set = set(chunk)
             base_counts = {}
             for path in chunk:
                 base = os.path.basename(path)
                 base_counts[base] = base_counts.get(base, 0) + 1
             unique_basenames = {os.path.basename(p): p for p in chunk
                                 if base_counts.get(os.path.basename(p)) == 1}
-            try:
-                cmd = im_convert + ['-ping'] + [p + '[0]' for p in chunk] + ['json:-']
-                proc = subprocess.Popen(cmd,
-                                        stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE,
-                                        env=im_env)
-                out, _ = proc.communicate()
-                if out:
-                    if isinstance(out, bytes):
-                        out = out.decode('utf-8', errors='replace')
-                    entries = self._parse_magick_json(out)
-                    matched_counts = {}
-                    for entry in entries:
-                        if not isinstance(entry, dict) or not isinstance(entry.get('image'), dict):
-                            continue
-                        img = entry['image']
-                        matched = None
-                        name = img.get('name')
-                        if name:
-                            clean_name = re.sub(r'\[\d+\]$', '', name)
-                            if clean_name in chunk_set:
-                                matched = clean_name
-                            else:
-                                abs_name = os.path.abspath(clean_name)
-                                if abs_name in chunk_set:
-                                    matched = abs_name
-                        if matched is None:
-                            base_name = img.get('baseName')
-                            if base_name and base_name in unique_basenames:
-                                matched = unique_basenames[base_name]
-                        if matched is not None:
-                            matched_counts[matched] = matched_counts.get(matched, 0) + 1
-                            if matched not in results:
-                                cleaned = self._clean_magick_image(img)
-                                if cleaned is not None:
-                                    results[matched] = cleaned
-                            elif matched_counts[matched] > 1:
-                                results[matched]['FrameCount'] = matched_counts[matched]
-            except OSError:
-                # ImageMagick is not installed
-                return results
-            except Exception:
-                pass
-            missing = [p for p in chunk if p not in results]
-            if missing and len(chunk) > 1:
-                for path in missing:
-                    image = self._run_magick_single(im_convert, path, im_env)
-                    if image is not None:
-                        results[path] = image
+            remaining = list(chunk)
+            while remaining:
+                ran = self._run_magick_chunk(im_identify, remaining, unique_basenames, im_env, results)
+                if ran is None:
+                    # ImageMagick is not installed
+                    return results
+                next_remaining = [p for p in remaining if p not in results]
+                if not next_remaining:
+                    break
+                # `identify` stops at the first corrupt/unreadable input file, so next_remaining[0]
+                # is the failing file; skip it and re-batch the remainder in a single call.
+                remaining = next_remaining[1:]
         return results
 
     def _compress_jpeg_target_size(self, body_path, im_convert, im_env):
@@ -1404,7 +1545,7 @@ class OptimizationChecks(object):
                         if hasattr(self, 'exiftool_metadata') and abs_body in self.exiftool_metadata:
                             check['info']['metadata'] = self.exiftool_metadata[abs_body]
                             cache_entry['metadata'] = self.exiftool_metadata[abs_body]
-                    # Use batched ImageMagick -ping metadata if available
+                    # Use batched ImageMagick identify -ping metadata if available
                     im_convert = self._get_im_convert_cmd()
                     im_env = self._get_im_env()
                     if 'magick' in cache_entry:
@@ -1416,7 +1557,8 @@ class OptimizationChecks(object):
                                 check['info']['magick'] = self.magick_metadata[abs_body]
                                 cache_entry['magick'] = self.magick_metadata[abs_body]
                         else:
-                            image = self._run_magick_single(im_convert, abs_body, im_env)
+                            im_identify = self._get_im_identify_cmd()
+                            image = self._run_magick_single(im_identify, abs_body, im_env)
                             if image is not None:
                                 check['info']['magick'] = image
                                 cache_entry['magick'] = image
