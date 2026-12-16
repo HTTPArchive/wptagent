@@ -37,7 +37,7 @@ python3 -m venv .venv
 
 - **Required for headless `--httparchive` runs:** `dnspython`, `pillow`, `psutil`, `requests`, `tornado`, `python-dateutil`. (`python-dateutil` is required by `HTTPArchive/utils.py`; `PyObjC`/`AppKit` and `selenium` are not needed for headless Chrome.)
 - **Recommended locally:** `ujson` (prevents `wptagent.py`'s import-time `pip install ujson` inside a venv) and `fonttools` (prevents a caught `ModuleNotFoundError` in `optimization_checks.py`'s font check, and is required by `internal/font_metadata_test.py`).
-- **System dependencies:** Chrome and ImageMagick (`magick`/`convert`). `ffmpeg` is not required when using `--headless`. `lighthouse` CLI (`npm i -g lighthouse`) is optional locally (skipped automatically when absent in local CLI mode). `exiftool` is optional for extra image metadata.
+- **System dependencies:** Chrome, ImageMagick (`magick`/`convert`), and `ffmpeg` (with AV1 decoding for the default local CLI `--screenrecording` mode; not required when using `--headless --noscreenrecording`). `lighthouse` CLI (`npm i -g lighthouse`) is optional locally (skipped automatically when absent in local CLI mode). `exiftool` is optional for extra image metadata.
 - **Full dependency lists:** `.github/workflows/requirements.txt` and `wptagent-install/ubuntu2604.sh` (adds GCP/BigQuery, `greenstalk`, `selenium`, `pytest`, `pylint`, `black`, etc.).
 
 Run commands with `.venv/bin/python ...` (or `source .venv/bin/activate` first).
@@ -46,13 +46,14 @@ Run commands with `.venv/bin/python ...` (or `source .venv/bin/activate` first).
 
 Passing `--testurl` or `--testspec` without `--server`, `--pubsub`, or `--beanstalk` enables **local CLI mode** (`options.local_cli = True`):
 
-- **Defaults:** `--shaper none`, `--nothrottle` (unless a non-`none` shaper is explicitly given), `--noidle`, `--healthcheckport 0`, and `--browser Chrome` (or `browser` from `--testspec`).
+- **Defaults:** `--shaper chrome` (DevTools throttling with `SocketLayerNetworkThrottling` enabled on Chrome 160+; or `--shaper none` when `--nothrottle` is passed), `--screenrecording`, `--noidle`, `--healthcheckport 0`, and `--browser Chrome` (or `browser` from `--testspec`).
 - **Cloud/queue isolation:** Strips `bq_datastore`, `bq_datastore_failures`, `gcs_test_archive`, `beanstalk_retry_queue`, `beanstalk_completed_queue`, `pubsub_retry_queue`, `pubsub_completed_queue`, `work_server`, `work_servers`, `profile_data`, and `gcs_har_upload.bucket`, so dumped production job JSON can be passed safely via `--testspec`.
-- **Host safety:** Skips `block_metadata()`, `sudo` commands (`safaridriver --enable`, `chmod`/`chown` on `~/.config`, `apt`, Chrome managed policy, `/etc/hosts` and `nocoin/hosts.txt`), `xcrun simctl` when the requested browser is already found, and auto-`pip install` in `WPTAgent.requires()`. Terminates only the browser or Lighthouse process group it spawned (never runs global `kill_all` on Chrome, `ffmpeg`, or `node`).
+- **Host safety:** Skips `block_metadata()`, `sudo` commands (`flush_dns()`, `safaridriver --enable`, `chmod`/`chown` on `~/.config`, `apt`, Chrome managed policy, `/etc/hosts` and `nocoin/hosts.txt`), `xcrun simctl` when the requested browser is already found, and auto-`pip install` in `WPTAgent.requires()`. Terminates only the browser or Lighthouse process group it spawned (never runs global `kill_all` on Chrome, `ffmpeg`, or `node`).
 
 ### CLI Flags
 
-- `--headless` — Launch Chrome with `--headless=new` and no display capture (uses DevTools trace screenshots for video; replaces `HeadlessChrome/` with `Chrome/` in the default UA when `uastring` is unset).
+- `--headless` — Launch Chrome with `--headless=new` and no display capture (replaces `HeadlessChrome/` with `Chrome/` in the default UA when `uastring` is unset; uses DevTools trace screenshots when `--noscreenrecording` is set).
+- `--screenrecording` / `--noscreenrecording` — Use Chrome DevTools `Page.startScreenRecording` (Chrome 153+, AV1 MP4, viewport target) instead of `ffmpeg` display capture or DevTools trace screenshots for desktop Chrome video. Enabled by default in local CLI mode (pass `--noscreenrecording` to opt out). Still uses `ffmpeg` (with AV1 decoding) in `visualmetrics.py` to extract frames; set `"keepvideo": 1` in `--testspec` to retain `{prefix}_video.mp4`.
 - `--httparchive [desktop|mobile]` — Emulate an HTTP Archive crawl job (`desktop` default; `mobile` emulates `360x512`, DPR `3`, and the Android Moto G4 UA with the installed Chrome version). Enables `--har` and writes `{prefix}_httparchive_{pages,requests,parsed_css}.json` locally without uploading to GCS or BigQuery.
 - `--nothrottle` — Strip `bwIn`, `bwOut`, `latency`, `plr`, `shaperLimit`, `throttle_cpu`, `dtShaper`, and `lighthouseThrottle`, and bypass traffic shaping (including Lighthouse's profile).
 - `--nolighthouse` — Set `lighthouse: 0` (otherwise skipped with a warning if `lighthouse` is not in `PATH` during local CLI mode).
@@ -63,7 +64,7 @@ Passing `--testurl` or `--testspec` without `--server`, `--pubsub`, or `--beanst
 ### Examples
 
 ```bash
-# Desktop HTTP Archive emulation (headless, no throttling)
+# Desktop HTTP Archive emulation (headless, default DevTools shaper + screen recording)
 .venv/bin/python wptagent.py -vv --headless --httparchive desktop \
   --testurl https://httparchive.org/ \
   --testoutdir ./tmp-out \

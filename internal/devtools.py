@@ -90,6 +90,8 @@ class DevTools(object):
         self.tab_id = None
         self.use_devtools_video = use_devtools_video
         self.recording_video = False
+        self.screen_recording = False
+        self.screen_recording_stream = None
         self.main_thread_blocked = False
         self.stylesheets = {}
         self.headers = {}
@@ -324,6 +326,8 @@ class DevTools(object):
 
     def close(self, close_tab=True):
         """Close the dev tools connection"""
+        if self.screen_recording or self.screen_recording_stream is not None:
+            self.stop_screen_recording()
         self.job['shaper'].set_devtools(None)
         if self.websocket:
             try:
@@ -705,6 +709,97 @@ class DevTools(object):
             self.profile_end('collect_trace')
             logging.debug("Time to collect trace: %0.3f sec", elapsed)
             self.recording_video = False
+
+    def start_screen_recording(self, max_width=None, max_height=None, frame_rate=None, audio=False):
+        """Start native CDP video recording via Page.startScreenRecording (Chrome 153+)"""
+        if self.is_webkit or self.is_ios or self.must_exit or self.websocket is None:
+            return False
+        if hasattr(self.websocket, 'connected') and not self.websocket.connected:
+            return False
+        params = {'audio': bool(audio)}
+        if max_width is not None and int(max_width) > 0:
+            params['maxWidth'] = int(max_width)
+        if max_height is not None and int(max_height) > 0:
+            params['maxHeight'] = int(max_height)
+        if frame_rate is not None and int(frame_rate) > 0:
+            params['frameRate'] = int(frame_rate)
+        response = self.send_command('Page.startScreenRecording', params, wait=True, timeout=10)
+        if response and 'result' in response and 'error' not in response:
+            self.screen_recording = True
+            self.screen_recording_stream = response['result'].get('stream')
+            logging.debug('Started CDP screen recording (stream=%s, params=%s)',
+                          self.screen_recording_stream, params)
+            return True
+        logging.error('Failed to start CDP screen recording (requires Chrome 153+): %s', response)
+        return False
+
+    def stop_screen_recording(self, output_file=None):
+        """Stop active CDP video recording and optionally write the MP4 stream to output_file"""
+        if not self.screen_recording and self.screen_recording_stream is None:
+            return False
+        self.screen_recording = False
+        saved_handle = self.screen_recording_stream
+        self.screen_recording_stream = None
+        if self.must_exit or self.websocket is None:
+            return False
+        if hasattr(self.websocket, 'connected') and not self.websocket.connected:
+            return False
+        handle = None
+        saved = False
+        try:
+            response = self.send_command('Page.stopScreenRecording', {}, wait=True, timeout=30)
+            if response and 'result' in response and 'error' not in response:
+                handle = response['result'].get('stream')
+            else:
+                logging.error('Failed to stop CDP screen recording: %s', response)
+            if handle and output_file is not None and not self.must_exit:
+                bytes_written = 0
+                eof = False
+                read_ok = True
+                try:
+                    with open(output_file, 'wb') as f_out:
+                        while not self.must_exit:
+                            if self.websocket is None or \
+                                    (hasattr(self.websocket, 'connected') and not self.websocket.connected):
+                                logging.error('DevTools websocket disconnected while reading screen recording')
+                                read_ok = False
+                                break
+                            chunk_resp = self.send_command(
+                                'IO.read', {'handle': handle, 'size': 1048576}, wait=True, timeout=30)
+                            if not chunk_resp or 'error' in chunk_resp or 'result' not in chunk_resp:
+                                logging.error('Failed to read CDP screen recording stream: %s', chunk_resp)
+                                read_ok = False
+                                break
+                            result = chunk_resp['result']
+                            data = result.get('data')
+                            if data:
+                                raw = base64.b64decode(data) if result.get('base64Encoded') else data.encode('utf-8')
+                                f_out.write(raw)
+                                bytes_written += len(raw)
+                            if result.get('eof'):
+                                eof = True
+                                break
+                except Exception:
+                    logging.exception('Error writing CDP screen recording to %s', output_file)
+                    read_ok = False
+                if read_ok and eof and bytes_written > 0:
+                    logging.debug('Saved CDP screen recording (%d bytes) to %s', bytes_written, output_file)
+                    saved = True
+                else:
+                    if read_ok and eof and bytes_written == 0:
+                        logging.warning('CDP screen recording stream was empty')
+                    if os.path.isfile(output_file):
+                        try:
+                            os.remove(output_file)
+                        except Exception:
+                            pass
+        finally:
+            close_handle = handle or saved_handle
+            if close_handle and self.websocket is not None and \
+                    (not hasattr(self.websocket, 'connected') or self.websocket.connected) and \
+                    not self.must_exit:
+                self.send_command('IO.close', {'handle': close_handle}, wait=True, timeout=10)
+        return saved
 
     def get_response_body(self, request_id, wait):
         """Retrieve and store the given response body (if necessary)"""

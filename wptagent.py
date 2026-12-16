@@ -698,6 +698,7 @@ class WPTAgent(object):
         self.alive()
         local_cli = getattr(self.options, 'local_cli', False)
         headless = getattr(self.options, 'headless', False)
+        screenrecording = getattr(self.options, 'screenrecording', False)
         ret = self.requires('dns', 'dnspython') and ret
         if sys.version_info < (3, 0):
             ret = self.requires('monotonic') and ret
@@ -795,8 +796,15 @@ class WPTAgent(object):
             elif platform.system() == "Windows":
                 self.capture_display = 'desktop'
             if self.capture_display is None:
-                logging.critical('No capture display available (pass --headless to run without display capture)')
-                ret = False
+                if screenrecording:
+                    logging.warning('No capture display available; only Chrome CDP screen recording will capture video')
+                else:
+                    logging.critical('No capture display available (pass --headless to run without display capture)')
+                    ret = False
+
+        if screenrecording and not self.options.android and not self.options.iOS and \
+                getattr(shutil, 'which', None) and not shutil.which('ffmpeg'):
+            logging.warning('ffmpeg not found in PATH; video frames will not be extracted from CDP screen recordings (pass --noscreenrecording to disable)')
 
         # Fix Lighthouse install permissions
         if platform.system() != "Windows" and not local_cli:
@@ -1447,6 +1455,13 @@ def main():
     parser.add_argument('--fps', type=int, choices=range(1, 61), default=10,
                         help='Video capture frame rate (defaults to 10). '
                              'Valid range is 1-60 (Linux only).')
+    parser.add_argument('--screenrecording', action='store_true', default=None,
+                        help='Use Chrome DevTools Page.startScreenRecording (Chrome 153+) '
+                             'instead of display capture or trace screenshots for desktop Chrome video '
+                             '(default for local CLI runs; pass --noscreenrecording to disable).')
+    parser.add_argument('--noscreenrecording', dest='screenrecording', action='store_false',
+                        help='Disable Chrome DevTools Page.startScreenRecording and use display capture '
+                             'or trace screenshots instead.')
 
     # Server/location configuration
     parser.add_argument('--server',
@@ -1463,10 +1478,11 @@ def main():
     parser.add_argument('--beanstalk',
                         help="Beanstalk queue server IP for work queues (default port of 11300).")
 
-    # Traffic-shaping options (defaults to host-based)
+    # Traffic-shaping options (defaults to host-based, or 'chrome' for local CLI runs)
     parser.add_argument('--shaper', help='Override default traffic shaper. '
                         'Current supported values are:\n'
-                        '    none - Disable traffic-shaping (i.e. when root is not available)\n.'
+                        '    none - Disable traffic-shaping (i.e. when root is not available).\n'
+                        '    chrome - Use Chrome DevTools traffic-shaping (enables SocketLayerNetworkThrottling on Chrome 160+).\n'
                         '    netem,<interface> - Use NetEm for bridging rndis traffic '
                         '(specify outbound interface).  i.e. --shaper netem,eth0\n'
                         '    remote,<server>,<down pipe>,<up pipe> - Connect to the remote server '
@@ -1564,9 +1580,11 @@ def main():
                              not options.beanstalk)
     if options.healthcheckport is None:
         options.healthcheckport = 0 if options.local_cli else 8889
+    if options.screenrecording is None:
+        options.screenrecording = bool(options.local_cli)
     if options.local_cli:
         if options.shaper is None:
-            options.shaper = 'none'
+            options.shaper = 'none' if options.nothrottle else 'chrome'
         if options.shaper == 'none':
             options.nothrottle = True
         options.noidle = True

@@ -997,7 +997,7 @@ class DevtoolsBrowser(object):
                     logging.exception('Error adding custom config for lighthouse test')
             else:
                 cpu_throttle = '{:.3f}'.format(self.job['throttle_cpu']) if 'throttle_cpu' in self.job else '1'
-                if self.job['dtShaper']:
+                if self.job['dtShaper'] or (getattr(self.options, 'shaper', None) == 'chrome' and not getattr(self.options, 'nothrottle', False)):
                     if self.options.android or ('mobile' in self.job and self.job['mobile']):
                         # 1.6Mbps down, 750Kbps up, 150ms RTT
                         command.extend(['--throttling-method', 'devtools', '--throttling.requestLatencyMs', '150', '--throttling.downloadThroughputKbps', '1600', '--throttling.uploadThroughputKbps', '750', '--throttling.cpuSlowdownMultiplier', cpu_throttle])

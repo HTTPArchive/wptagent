@@ -65,6 +65,7 @@ class DesktopBrowser(BaseBrowser):
         self.stop_ffmpeg = False
         self.ffmpeg_output_thread = None
         self.video_capture_running = False
+        self.use_screen_recording = False
         self.video_processing = None
         self.pcap_file = None
         self.pcap_thread = None
@@ -117,7 +118,8 @@ class DesktopBrowser(BaseBrowser):
                 if 'browser_info' in job and 'other_exes' in job['browser_info']:
                     for exe in job['browser_info']['other_exes']:
                         kill_all(exe, True)
-            if self.options.shaper is None or self.options.shaper != 'none':
+            if not getattr(self.options, 'local_cli', False) and \
+                    (self.options.shaper is None or self.options.shaper != 'none'):
                 flush_dns()
             if 'profile' in task:
                 if not task['cached'] and os.path.isdir(task['profile']):
@@ -496,7 +498,8 @@ class DesktopBrowser(BaseBrowser):
                 self.profile_end('desktop.start_pcap')
 
             # Start video capture
-            if self.job['capture_display'] is not None and not self.job['disable_video']:
+            if self.job['capture_display'] is not None and not self.job['disable_video'] and \
+                    not self.use_screen_recording:
                 screen_width = 1920
                 screen_height = 1280
                 device_pixel_ratio = None
@@ -700,7 +703,7 @@ class DesktopBrowser(BaseBrowser):
             except Exception:
                 logging.exception('Error terminating ffmpeg')
             self.ffmpeg = None
-        if not getattr(self.options, 'local_cli', False):
+        if not self.use_screen_recording and not getattr(self.options, 'local_cli', False):
             if platform.system() == 'Windows':
                 from .os_util import kill_all
                 kill_all('ffmpeg.exe', True)
@@ -736,8 +739,10 @@ class DesktopBrowser(BaseBrowser):
             args = [sys.executable, visualmetrics, '-i', task['video_file'],
                     '-d', video_path, '--force', '--quality',
                     '{0:d}'.format(self.job['imageQuality']),
-                    '--viewport', '--orange', '--maxframes', '50', '--histogram', histograms,
+                    '--orange', '--maxframes', '50', '--histogram', histograms,
                     '--progress', progress_file]
+            if not self.use_screen_recording:
+                args.append('--viewport')
             if 'debug' in self.job and self.job['debug']:
                 args.append('-vvvv')
             if not task['navigated']:

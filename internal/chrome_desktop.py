@@ -13,7 +13,7 @@ import subprocess
 import shutil
 import threading
 import time
-from .desktop_browser import DesktopBrowser
+from .desktop_browser import DesktopBrowser, SET_ORANGE
 from .devtools_browser import DevtoolsBrowser
 from .support.netlog import Netlog
 try:
@@ -98,7 +98,8 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
     def __init__(self, path, options, job):
         self.options = options
         DesktopBrowser.__init__(self, path, options, job)
-        use_devtools_video = True if self.job['capture_display'] is None else False
+        self.use_screen_recording = bool(getattr(options, 'screenrecording', False))
+        use_devtools_video = False if self.use_screen_recording else (self.job['capture_display'] is None)
         DevtoolsBrowser.__init__(self, options, job, use_devtools_video=use_devtools_video)
         self.start_page = 'http://127.0.0.1:8888/orange.html'
         self.connected = False
@@ -163,6 +164,9 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
         if platform.system() == "Linux":
             args.append('--disable-setuid-sandbox')
             args.append('--disable-dev-shm-usage')
+        if not getattr(self.options, 'nothrottle', False) and \
+                (job.get('dtShaper') or getattr(self.options, 'shaper', None) == 'chrome'):
+            features.append('SocketLayerNetworkThrottling')
         if len(features):
             args.append('--enable-features=' + ','.join(features))
         if len(ENABLE_BLINK_FEATURES):
@@ -412,6 +416,24 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
     def on_start_recording(self, task):
         """Notification that we are about to start an operation that needs to be recorded"""
         DesktopBrowser.on_start_recording(self, task)
+        if self.use_screen_recording and task is not None:
+            task.pop('video_file', None)
+            if self.devtools is not None and not self.must_exit and \
+                    task.get('log_data') and not self.job['disable_video']:
+                self.profile_start('chrome.start_video')
+                if task['navigated']:
+                    self.execute_js(SET_ORANGE)
+                    time.sleep(1)
+                video_file = os.path.join(task['dir'], task['prefix']) + '_video.mp4'
+                fps = int(self.job['fps']) if self.job.get('fps') else None
+                max_width = int(task['width']) if task.get('width') else None
+                max_height = int(task['height']) if task.get('height') else None
+                if self.devtools.start_screen_recording(max_width=max_width,
+                                                        max_height=max_height,
+                                                        frame_rate=fps,
+                                                        audio=False):
+                    task['video_file'] = video_file
+                self.profile_end('chrome.start_video')
         with self.netlog_lock:
             self.netlog_event_count = 0
             if self.netlog_fp:
@@ -443,6 +465,12 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
     def on_stop_capture(self, task):
         """Do any quick work to stop things that are capturing data"""
         DesktopBrowser.on_stop_capture(self, task)
+        if self.use_screen_recording and self.devtools is not None:
+            self.profile_start('chrome.stop_video')
+            video_file = task.get('video_file') if task is not None else None
+            if not self.devtools.stop_screen_recording(video_file) and task is not None:
+                task.pop('video_file', None)
+            self.profile_end('chrome.stop_video')
         DevtoolsBrowser.on_stop_capture(self, task)
 
     def on_stop_recording(self, task):

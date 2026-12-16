@@ -115,17 +115,20 @@ def extract_frames(video, directory, full_resolution, viewport):
         # escape directory name
         # see https://en.wikibooks.org/wiki/FFMPEG_An_Intermediate_Guide/image_sequence#Percent_in_filename
         dir_escaped = directory.replace("%", "%%")
-        command = ['ffmpeg', '-v', 'debug', '-i', video, '-vsync', '0',
-                   '-vf', crop + scale + decimate + '=max=0:hi=64:lo=640:frac=0.001',
-                   os.path.join(dir_escaped, 'img-%d.png')]
-        logging.debug(' '.join(command))
-        proc = subprocess.Popen(command, stderr=subprocess.PIPE, universal_newlines=True)
-        _, stderr = proc.communicate()
-        if (sys.version_info >= (3, 0)):
-            try:
-                stderr = stderr.decode('utf-8')
-            except Exception:
-                pass
+        for sync_args in (['-fps_mode', 'passthrough'], ['-vsync', '0']):
+            command = ['ffmpeg', '-v', 'debug', '-i', video] + sync_args + [
+                       '-vf', crop + scale + decimate + '=max=0:hi=64:lo=640:frac=0.001',
+                       os.path.join(dir_escaped, 'img-%d.png')]
+            logging.debug(' '.join(command))
+            proc = subprocess.Popen(command, stderr=subprocess.PIPE, universal_newlines=True)
+            _, stderr = proc.communicate()
+            if (sys.version_info >= (3, 0)):
+                try:
+                    stderr = stderr.decode('utf-8')
+                except Exception:
+                    pass
+            if proc.returncode == 0 or "Unrecognized option 'fps_mode'" not in stderr:
+                break
         lines = stderr.splitlines()
 
         pattern = re.compile(r'keep pts:[0-9]+ pts_time:(?P<timecode>[0-9\.]+)')

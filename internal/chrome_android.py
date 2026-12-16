@@ -157,6 +157,9 @@ class ChromeAndroid(AndroidBrowser, DevtoolsBrowser):
         if 'netlog' in job and job['netlog']:
             self.adb.shell(['rm', '/data/local/tmp/netlog.txt'])
             args.append('--log-net-log=/data/local/tmp/netlog.txt')
+        if not getattr(self.options, 'nothrottle', False) and \
+                (job.get('dtShaper') or getattr(self.options, 'shaper', None) == 'chrome'):
+            features.append('SocketLayerNetworkThrottling')
         if len(features):
             args.append('--enable-features=' + ','.join(features))
         if len(ENABLE_BLINK_FEATURES):

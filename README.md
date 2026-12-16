@@ -79,6 +79,7 @@ There are separate lines of development under different licenses (pull requests 
 
 - `--xvfb`: Use an [Xvfb] virtual display for headless testing.
 - `--fps`: Video capture frame rate (defaults to 10). Valid range is 1–60.
+- `--screenrecording` / `--noscreenrecording`: Use Chrome DevTools `Page.startScreenRecording` (Chrome 153+) instead of display capture or trace screenshots for desktop Chrome video (enabled by default for local CLI runs; requires `ffmpeg` with AV1 decoding to extract frames via `visualmetrics.py`).
 
 [Xvfb]: https://en.wikipedia.org/wiki/Xvfb
 
@@ -140,8 +141,8 @@ The test result is written as JSON to `stdout`. If a server, location, and key a
 - `--testoutdir` (optional): Output directory for the raw test artifacts (and HTTP Archive table JSON files when `--httparchive` is set)
 - `--testruns`: Number of runs to test. Defaults to 1.
 - `--testrv`: Include repeat view (defaults to only testing first view)
-- `--headless`: Run desktop Chrome with `--headless=new` and no display capture (uses DevTools trace screenshots when video capture is enabled)
-- `--nothrottle`: Disable all network and CPU throttling (default when running locally without `--server`/`--pubsub`/`--beanstalk` and `--shaper none`)
+- `--headless`: Run desktop Chrome with `--headless=new` and no display capture (uses `Page.startScreenRecording` by default in local CLI mode, or DevTools trace screenshots with `--noscreenrecording`)
+- `--nothrottle`: Disable all network and CPU throttling (local CLI runs otherwise default to `--shaper chrome` with `SocketLayerNetworkThrottling` on Chrome 160+)
 - `--httparchive [desktop|mobile]`: Emulate an HTTP Archive crawl job locally (defaults to `desktop`), saving HAR and `{prefix}_httparchive_{pages,requests,parsed_css}.json` locally without uploading to GCS, BigQuery, or job queues
 - `--nolighthouse`: Skip Lighthouse even when enabled by `--httparchive` or `--testspec` (also skipped automatically in local CLI mode if `lighthouse` is not in `PATH`)
 
