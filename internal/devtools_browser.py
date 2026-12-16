@@ -1215,13 +1215,19 @@ class DevtoolsBrowser(object):
             try:
                 logging.debug('wappalyzer_detect')
                 cookies = {}
-                response = self.devtools.send_command("Storage.getCookies", {}, wait=True, timeout=60)
-                if response is not None and 'result' in response and 'cookies' in response['result']:
-                    for cookie in response['result']['cookies']:
-                        name = cookie['name'].lower()
-                        if name not in cookies:
-                            cookies[name] = []
-                        cookies[name].append(cookie['value'])
+                page_url = task['page_data'].get('document_URL')
+                if not page_url:
+                    page_url = self.devtools.execute_js("document.location.href")
+                if page_url and isinstance(page_url, (str, unicode)):
+                    response = self.devtools.send_command("Network.getCookies",
+                                                          {'urls': [page_url]},
+                                                          wait=True, timeout=60)
+                    if response is not None and 'result' in response and 'cookies' in response['result']:
+                        for cookie in response['result']['cookies']:
+                            name = cookie['name'].lower()
+                            if name not in cookies:
+                                cookies[name] = []
+                            cookies[name].append(cookie['value'])
                 # Get the relavent DNS records for the origin
                 dns = {}
                 dns_types = ['a', 'aaaa', 'cname', 'ns', 'mx', 'txt', 'soa', 'https', 'svcb']
