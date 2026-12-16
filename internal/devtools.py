@@ -877,6 +877,51 @@ class DevTools(object):
                 self.get_response_body(request_id, True)
         self.profile_end('get_response_bodies')
 
+    def get_cross_origin_stylesheet_bodies(self, max_length=1000000):
+        """Return captured bodies for main-frame cross-origin no-cors stylesheets"""
+        bodies = []
+        if max_length <= 0 or self.main_frame is None:
+            return bodies
+        byte_limit = max_length * 4
+        seen_urls = set()
+        for request_id, events in list(self.requests.items()):
+            if not events.get('fromNet'):
+                continue
+            body = self.response_bodies.get(request_id)
+            if not body:
+                continue
+            req_events = events.get('request') or ()
+            if not req_events or req_events[-1].get('frameId') != self.main_frame:
+                continue
+            resp_events = events.get('response') or ()
+            last_resp = resp_events[-1].get('response', {}) if resp_events else {}
+            if last_resp.get('status') != 200:
+                continue
+            headers = (events.get('requestExtra') or {}).get('headers') or events.get('request_headers')
+            fetch_dest = (self.get_header_value(headers, 'Sec-Fetch-Dest') or '').strip().lower()
+            if fetch_dest != 'style':
+                continue
+            fetch_site = (self.get_header_value(headers, 'Sec-Fetch-Site') or '').strip().lower()
+            if fetch_site not in ('cross-site', 'same-site'):
+                continue
+            fetch_mode = (self.get_header_value(headers, 'Sec-Fetch-Mode') or '').strip().lower()
+            if fetch_mode != 'no-cors':
+                continue
+            url = last_resp.get('url') or req_events[-1].get('request', {}).get('url')
+            if url:
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+            if isinstance(body, bytes):
+                text = body[:byte_limit].decode('utf-8', 'replace')[:max_length]
+            elif isinstance(body, (str, unicode)):
+                text = body[:max_length]
+            else:
+                continue
+            if text:
+                bodies.append(text)
+        return bodies
+
     def get_request(self, request_id, include_bodies):
         """Get the given request details if it is a real request"""
         request = None

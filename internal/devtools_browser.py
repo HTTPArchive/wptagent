@@ -1277,8 +1277,13 @@ class DevtoolsBrowser(object):
                     if dns_type not in dns:
                         dns[dns_type] = []
                 logging.debug('Wappalyzer DNS for %s: %s', self.document_domain, json.dumps(dns))
+                extra_css = []
+                try:
+                    extra_css = self.devtools.get_cross_origin_stylesheet_bodies()
+                except Exception:
+                    logging.exception("Exception collecting cross-origin CSS for Wappalyzer")
                 # Generate the wappalyzer script
-                detect_script = self.wappalyzer_script(request_headers, cookies, dns)
+                detect_script = self.wappalyzer_script(request_headers, cookies, dns, extra_css)
                 response = self.devtools.send_command("Runtime.evaluate",
                                                       {'expression': detect_script,
                                                        'awaitPromise': True,
@@ -1305,7 +1310,7 @@ class DevtoolsBrowser(object):
             task['page_data']['wappalyzer_failed'] = 1
         self.profile_end('dtbrowser.wappalyzer_detect')
 
-    def wappalyzer_script(self, response_headers, cookies, dns):
+    def wappalyzer_script(self, response_headers, cookies, dns, extra_css=None):
         """Build the wappalyzer script to run in-browser"""
         script = None
         try:
@@ -1394,6 +1399,7 @@ class DevtoolsBrowser(object):
                 script = base_script.replace('%COOKIES%', json.dumps(cookies))
                 script = script.replace('%DNS%', json.dumps(dns))
                 script = script.replace('%RESPONSE_HEADERS%', json.dumps(headers))
+                script = script.replace('%EXTRA_CSS%', json.dumps(extra_css or []))
         except Exception:
             logging.exception('Error building wappalyzer script')
         return script

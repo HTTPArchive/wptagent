@@ -5,20 +5,48 @@
   const cookies = %COOKIES%;
   const responseHeaders = %RESPONSE_HEADERS%;
   const dns = %DNS%;
+  const extraCss = %EXTRA_CSS%;
   Wappalyzer.setTechnologies(wappalyzer_technologies);
   Wappalyzer.setCategories(wappalyzer_categories);
 
   async function runWappalyzer() {
-    // CSS rules
+    // CSS rules (cap each stylesheet to 1,000,000 chars, matching upstream driver.js)
+    const maxCssLength = 1000000
     let css = []
     try {
       for (const sheet of Array.from(document.styleSheets)) {
-        for (const rules of Array.from(sheet.cssRules)) {
-          css.push(rules.cssText)
+        try {
+          let sheetLength = 0
+          for (const rule of Array.from(sheet.cssRules)) {
+            const sep = sheetLength > 0 ? 1 : 0
+            if (sheetLength + sep >= maxCssLength) {
+              break
+            }
+            const text = rule.cssText
+            if (!text) {
+              continue
+            }
+            const remaining = maxCssLength - sheetLength - sep
+            if (text.length >= remaining) {
+              css.push(text.slice(0, remaining))
+              break
+            }
+            css.push(text)
+            sheetLength += sep + text.length
+          }
+        } catch (error) {
+          // Cross-origin stylesheet; skip and continue
         }
       }
     } catch (error) {
       // Continue
+    }
+    if (Array.isArray(extraCss)) {
+      for (const sheet of extraCss) {
+        if (typeof sheet === 'string' && sheet.length) {
+          css.push(sheet.length > maxCssLength ? sheet.slice(0, maxCssLength) : sheet)
+        }
+      }
     }
     css = css.join('\n')
       
