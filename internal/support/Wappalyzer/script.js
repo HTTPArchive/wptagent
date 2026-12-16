@@ -6,6 +6,7 @@
   const responseHeaders = %RESPONSE_HEADERS%;
   const dns = %DNS%;
   const extraCss = %EXTRA_CSS%;
+  const xhr = %XHR%;
   Wappalyzer.setTechnologies(wappalyzer_technologies);
   Wappalyzer.setCategories(wappalyzer_categories);
 
@@ -83,10 +84,12 @@
       scriptSrc: scripts,
       dns: dns
     });
+    const xhrTargets = normalizeXhr(xhr);
     let dom = getDom(Wappalyzer.technologies);
     detections = detections.concat(analyzeDom(dom, Wappalyzer.technologies));
     let js = getJs(Wappalyzer.technologies);
     detections = detections.concat(analyzeJS(js, Wappalyzer.technologies));
+    detections = detections.concat(analyzeXhr(xhrTargets, Wappalyzer.technologies));
     let resolved = Wappalyzer.resolve(detections);
 
     // Re-run the analysis for the subset of technologies that depend on something else
@@ -113,6 +116,7 @@
       detections = detections.concat(analyzeDom(dom, requires_tech));
       js = getJs(requires_tech);
       detections = detections.concat(analyzeJS(js, requires_tech));
+      detections = detections.concat(analyzeXhr(xhrTargets, requires_tech));
       resolved = Wappalyzer.resolve(detections);
     }
 
@@ -587,6 +591,128 @@
     })
 
     wildcardBest.forEach((detection) => results.push(detection))
+    return results
+  }
+
+  function normalizeXhr(items) {
+    const hostnames = []
+    const pathnames = []
+    const hostPaths = []
+    const seenHostnames = new Set()
+    const seenPathnames = new Set()
+    const seenHostPaths = new Set()
+    const list = Array.isArray(items) ? items : items ? [items] : []
+
+    for (const item of list) {
+      if (typeof item !== 'string' || !item) {
+        continue
+      }
+
+      const clean = item.split(/[?#]/, 1)[0]
+      if (!clean) {
+        continue
+      }
+
+      let hostname = ''
+      let pathname = ''
+
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
+        let parsed
+        try {
+          parsed = new URL(clean)
+        } catch (error) {
+          continue
+        }
+        if (
+          (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+          !parsed.hostname
+        ) {
+          continue
+        }
+        hostname = parsed.hostname.toLowerCase()
+        pathname = parsed.pathname || '/'
+      } else {
+        const slashIndex = clean.indexOf('/')
+        const rawHost = slashIndex === -1 ? clean : clean.slice(0, slashIndex)
+        if (/^[a-z][a-z0-9+.-]*:(?!\d+$)/i.test(rawHost)) {
+          continue
+        }
+        hostname = rawHost.replace(/:\d+$/, '').toLowerCase()
+        pathname = slashIndex === -1 ? '' : clean.slice(slashIndex)
+      }
+
+      if (hostname && !seenHostnames.has(hostname)) {
+        seenHostnames.add(hostname)
+        hostnames.push(hostname)
+      }
+      if (pathname && !seenPathnames.has(pathname)) {
+        seenPathnames.add(pathname)
+        pathnames.push(pathname)
+      }
+      const hostPath = `${hostname}${pathname}`
+      if (hostPath && !seenHostPaths.has(hostPath)) {
+        seenHostPaths.add(hostPath)
+        hostPaths.push(hostPath)
+      }
+    }
+
+    return { hostnames, pathnames, hostPaths }
+  }
+
+  function analyzeXhr(targets, technologies) {
+    const results = []
+    if (!targets || !targets.hostPaths.length) {
+      return results
+    }
+
+    const { hostnames, pathnames, hostPaths } = targets
+
+    for (const technology of technologies) {
+      const patterns = technology.xhr || []
+      if (!patterns.length) {
+        continue
+      }
+
+      for (const pattern of patterns) {
+        const raw = typeof pattern.value === 'string' ? pattern.value : ''
+        let candidates
+        if (!raw.includes('/')) {
+          candidates = hostnames
+        } else if (raw.startsWith('/') || raw.startsWith('^/')) {
+          candidates = pathnames
+        } else {
+          candidates = hostPaths
+        }
+
+        let best = null
+        for (const value of candidates) {
+          const matches = pattern.regex.exec(value)
+          if (matches) {
+            const version = Wappalyzer.resolveVersion(pattern, value)
+            if (!best || (version || '').length > (best.version || '').length) {
+              best = {
+                technology,
+                pattern: {
+                  ...pattern,
+                  type: 'xhr',
+                  value,
+                  match: matches[0],
+                },
+                version,
+              }
+            }
+            if (!pattern.version) {
+              break
+            }
+          }
+        }
+
+        if (best) {
+          results.push(best)
+        }
+      }
+    }
+
     return results
   }
 

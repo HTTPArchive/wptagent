@@ -1282,8 +1282,13 @@ class DevtoolsBrowser(object):
                     extra_css = self.devtools.get_cross_origin_stylesheet_bodies()
                 except Exception:
                     logging.exception("Exception collecting cross-origin CSS for Wappalyzer")
+                xhr = []
+                try:
+                    xhr = self.devtools.get_xhr_urls()
+                except Exception:
+                    logging.exception("Exception collecting XHR URLs for Wappalyzer")
                 # Generate the wappalyzer script
-                detect_script = self.wappalyzer_script(request_headers, cookies, dns, extra_css)
+                detect_script = self.wappalyzer_script(request_headers, cookies, dns, extra_css, xhr)
                 response = self.devtools.send_command("Runtime.evaluate",
                                                       {'expression': detect_script,
                                                        'awaitPromise': True,
@@ -1310,7 +1315,7 @@ class DevtoolsBrowser(object):
             task['page_data']['wappalyzer_failed'] = 1
         self.profile_end('dtbrowser.wappalyzer_detect')
 
-    def wappalyzer_script(self, response_headers, cookies, dns, extra_css=None):
+    def wappalyzer_script(self, response_headers, cookies, dns, extra_css=None, xhr=None):
         """Build the wappalyzer script to run in-browser"""
         script = None
         try:
@@ -1400,6 +1405,7 @@ class DevtoolsBrowser(object):
                 script = script.replace('%DNS%', json.dumps(dns))
                 script = script.replace('%RESPONSE_HEADERS%', json.dumps(headers))
                 script = script.replace('%EXTRA_CSS%', json.dumps(extra_css or []))
+                script = script.replace('%XHR%', json.dumps(xhr or []))
         except Exception:
             logging.exception('Error building wappalyzer script')
         return script

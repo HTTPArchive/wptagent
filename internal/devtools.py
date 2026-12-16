@@ -922,6 +922,51 @@ class DevTools(object):
                 bodies.append(text)
         return bodies
 
+    def get_xhr_urls(self, max_urls=1000, max_url_length=2048):
+        """Return deduplicated host+path strings for captured XHR/fetch/ping requests"""
+        urls = []
+        if max_urls <= 0 or max_url_length <= 0:
+            return urls
+        xhr_types = ('xhr', 'fetch', 'ping')
+        seen = set()
+        for events in list(self.requests.values()):
+            req_events = events.get('request') or ()
+            if not req_events:
+                continue
+            resp_events = events.get('response') or ()
+            req_type = req_events[-1].get('type')
+            if not req_type and resp_events:
+                req_type = resp_events[-1].get('type')
+            if not req_type:
+                req_type = req_events[0].get('type')
+            if not isinstance(req_type, (str, unicode)) or req_type.lower() not in xhr_types:
+                continue
+            last_resp = resp_events[-1].get('response', {}) if resp_events else {}
+            url = last_resp.get('url') or req_events[-1].get('request', {}).get('url')
+            if not url or not isinstance(url, (str, unicode)):
+                continue
+            try:
+                parsed = urlsplit(url)
+                scheme = (parsed.scheme or '').lower()
+                hostname = (parsed.hostname or '').lower()
+            except ValueError:
+                continue
+            if scheme not in ('http', 'https') or not hostname:
+                continue
+            if ':' in hostname:
+                hostname = '[{0}]'.format(hostname)
+            pathname = parsed.path or '/'
+            if not pathname.startswith('/'):
+                pathname = '/' + pathname
+            target = (hostname + pathname)[:max_url_length]
+            if target in seen:
+                continue
+            seen.add(target)
+            urls.append(target)
+            if len(urls) >= max_urls:
+                break
+        return urls
+
     def get_request(self, request_id, include_bodies):
         """Get the given request details if it is a real request"""
         request = None
