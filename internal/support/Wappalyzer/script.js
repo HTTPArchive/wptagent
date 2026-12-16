@@ -73,7 +73,7 @@
     // Run the analysis 
     const html = new window.XMLSerializer().serializeToString(document);
     const text = document.body && document.body.innerText;
-    let detections = await Wappalyzer.analyze({
+    const items = {
       url: window.top.location.href,
       html: html,
       text: text,
@@ -83,7 +83,8 @@
       cookies: cookies,
       scriptSrc: scripts,
       dns: dns
-    });
+    };
+    let detections = await Wappalyzer.analyze(items);
     const xhrTargets = normalizeXhr(xhr);
     let dom = getDom(Wappalyzer.technologies);
     detections = detections.concat(analyzeDom(dom, Wappalyzer.technologies));
@@ -92,31 +93,42 @@
     detections = detections.concat(analyzeXhr(xhrTargets, Wappalyzer.technologies));
     let resolved = Wappalyzer.resolve(detections);
 
-    // Re-run the analysis for the subset of technologies that depend on something else
-    const requires = Wappalyzer.requires.filter(({ name, technologies }) =>
-      resolved.some(({ name: _name }) => _name === name)
-    )
-    let requires_tech = [];
-    for (let entry of requires) {
-      requires_tech = requires_tech.concat(entry['technologies']);
-    }
-    if (requires_tech.length) {
-      detections = detections.concat(await Wappalyzer.analyze({
-          url: window.top.location.href,
-          html: html,
-          text: text,
-          css: css,
-          headers: responseHeaders,
-          meta: meta,
-          cookies: cookies,
-          scriptSrc: scripts,
-          dns: dns
-        }, requires_tech));
-      dom = getDom(requires_tech);
-      detections = detections.concat(analyzeDom(dom, requires_tech));
-      js = getJs(requires_tech);
-      detections = detections.concat(analyzeJS(js, requires_tech));
-      detections = detections.concat(analyzeXhr(xhrTargets, requires_tech));
+    // Re-run analysis for technologies that depend on detected technologies or categories
+    // until no new dependent technologies match (evaluating each at most once).
+    const evaluated = new Set();
+    while (true) {
+      const resolvedNames = new Set(resolved.map(({ name }) => name));
+      const resolvedCategories = new Set(
+        resolved.flatMap(({ categories }) => categories.map(({ id }) => id))
+      );
+      const nextTech = [];
+      const queue = (technologies) => {
+        for (const tech of technologies) {
+          if (!evaluated.has(tech.name)) {
+            evaluated.add(tech.name);
+            nextTech.push(tech);
+          }
+        }
+      };
+      for (const { name, technologies } of Wappalyzer.requires) {
+        if (resolvedNames.has(name)) {
+          queue(technologies);
+        }
+      }
+      for (const { categoryId, technologies } of Wappalyzer.categoryRequires) {
+        if (resolvedCategories.has(categoryId)) {
+          queue(technologies);
+        }
+      }
+      if (!nextTech.length) {
+        break;
+      }
+      detections = detections.concat(await Wappalyzer.analyze(items, nextTech));
+      dom = getDom(nextTech);
+      detections = detections.concat(analyzeDom(dom, nextTech));
+      js = getJs(nextTech);
+      detections = detections.concat(analyzeJS(js, nextTech));
+      detections = detections.concat(analyzeXhr(xhrTargets, nextTech));
       resolved = Wappalyzer.resolve(detections);
     }
 
