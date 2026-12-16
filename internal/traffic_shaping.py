@@ -82,6 +82,9 @@ class TrafficShaper(object):
 
     def configure(self, job, task):
         """Enable traffic-shaping"""
+        if getattr(self.options, 'nothrottle', False):
+            logging.debug('Traffic shaping disabled (--nothrottle)')
+            return True
         ret = False
         in_bps = 0
         if 'bwIn' in job:

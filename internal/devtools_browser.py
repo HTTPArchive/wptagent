@@ -47,6 +47,7 @@ class DevtoolsBrowser(object):
         self.browser_version = None
         self.use_devtools_video = use_devtools_video
         self.lighthouse_command = None
+        self.lighthouse_proc = None
         self.devtools_screenshot = True
         self.must_exit_now = False
         self.support_path = os.path.join(os.path.abspath(os.path.dirname(__file__)), 'support')
@@ -214,6 +215,8 @@ class DevtoolsBrowser(object):
                             ua_string = ua_string.replace(match.group(1), original_version)
                 else:
                     ua_string = self.job['uastring']
+            elif getattr(self.options, 'headless', False) and ua_string is not None:
+                ua_string = ua_string.replace('HeadlessChrome/', 'Chrome/')
             if ua_string is not None and 'AppendUA' in task:
                 ua_string += ' ' + task['AppendUA']
             if ua_string is not None:
@@ -941,7 +944,11 @@ class DevtoolsBrowser(object):
         cmd = self.lighthouse_command
         self.task['lighthouse_log'] = cmd + "\n"
         logging.debug(cmd)
-        proc = subprocess.Popen(cmd, shell=True, stderr=subprocess.PIPE)
+        popen_kwargs = {'shell': True, 'stderr': subprocess.PIPE}
+        if os.name != 'nt':
+            popen_kwargs['preexec_fn'] = os.setsid
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        self.lighthouse_proc = proc
         for line in iter(proc.stderr.readline, b''):
             try:
                 line = unicode(line,errors='ignore')
@@ -1032,14 +1039,28 @@ class DevtoolsBrowser(object):
             cmd = ' '.join(command)
             self.lighthouse_command = cmd
             # Give lighthouse up to 10 minutes to run all of the audits
+            self.lighthouse_proc = None
+            lh_thread = None
             try:
                 lh_thread = threading.Thread(target=self.lighthouse_thread)
                 lh_thread.start()
                 lh_thread.join(600)
             except Exception:
                 logging.exception('Error running lighthouse audits')
-            from .os_util import kill_all
-            kill_all('node', True)
+            if getattr(self.options, 'local_cli', False):
+                if lh_thread is not None and lh_thread.is_alive() and self.lighthouse_proc is not None:
+                    try:
+                        if os.name != 'nt':
+                            import signal
+                            os.killpg(os.getpgid(self.lighthouse_proc.pid), signal.SIGKILL)
+                        else:
+                            self.lighthouse_proc.kill()
+                    except Exception:
+                        pass
+            else:
+                from .os_util import kill_all
+                kill_all('node', True)
+            self.lighthouse_proc = None
             self.job['shaper'].reset()
             # Rename and compress the trace file, delete the other assets
             if self.job['keep_lighthouse_trace'] and not discard_archive:

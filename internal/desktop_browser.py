@@ -108,14 +108,15 @@ class DesktopBrowser(BaseBrowser):
             from .os_util import kill_all
             from .os_util import flush_dns
             logging.debug("Preparing browser")
-            if self.path is not None:
-                try:
-                    kill_all(os.path.basename(self.path), True)
-                except OSError:
-                    pass
-            if 'browser_info' in job and 'other_exes' in job['browser_info']:
-                for exe in job['browser_info']['other_exes']:
-                    kill_all(exe, True)
+            if not getattr(self.options, 'local_cli', False):
+                if self.path is not None:
+                    try:
+                        kill_all(os.path.basename(self.path), True)
+                    except OSError:
+                        pass
+                if 'browser_info' in job and 'other_exes' in job['browser_info']:
+                    for exe in job['browser_info']['other_exes']:
+                        kill_all(exe, True)
             if self.options.shaper is None or self.options.shaper != 'none':
                 flush_dns()
             if 'profile' in task:
@@ -127,8 +128,9 @@ class DesktopBrowser(BaseBrowser):
         except Exception as err:
             logging.exception("Exception preparing Browser: %s", err.__str__())
         # Modify the hosts file for non-Chrome browsers
-        self.restore_hosts()
-        self.modify_hosts(task, task['dns_override'])
+        if not getattr(self.options, 'local_cli', False):
+            self.restore_hosts()
+            self.modify_hosts(task, task['dns_override'])
         self.profile_end('desktop.prepare')
 
     def modify_hosts(self, task, hosts):
@@ -304,27 +306,44 @@ class DesktopBrowser(BaseBrowser):
         if self.rosetta:
             command_line = 'arch -arm64 ' + command_line
         logging.debug(command_line)
+        stdout = sys.stderr if getattr(self.options, 'testout', None) else None
         if platform.system() == 'Windows':
-            self.proc = subprocess.Popen(command_line, shell=True)
+            self.proc = subprocess.Popen(command_line, shell=True, stdout=stdout)
         else:
-            self.proc = subprocess.Popen(command_line, preexec_fn=os.setsid, shell=True)
+            self.proc = subprocess.Popen(command_line, preexec_fn=os.setsid, shell=True, stdout=stdout)
 
     def close_browser(self, job, _task):
         """Terminate the browser but don't do all of the cleanup that stop does"""
         self.profile_start('desktop.close_browser')
         if self.proc:
             logging.debug("Closing browser")
-            from .os_util import kill_all
-            try:
-                kill_all(os.path.basename(self.path), False)
-            except OSError:
-                pass
-            if 'browser_info' in job and 'other_exes' in job['browser_info']:
-                for exe in job['browser_info']['other_exes']:
-                    kill_all(exe, False)
+            local_cli = getattr(self.options, 'local_cli', False)
+            if not local_cli:
+                from .os_util import kill_all
+                try:
+                    kill_all(os.path.basename(self.path), False)
+                except OSError:
+                    pass
+                if 'browser_info' in job and 'other_exes' in job['browser_info']:
+                    for exe in job['browser_info']['other_exes']:
+                        kill_all(exe, False)
             try:
                 if platform.system() != 'Windows':
-                    os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                    pgid = None
+                    try:
+                        pgid = os.getpgid(self.proc.pid)
+                        os.killpg(pgid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    if local_cli:
+                        try:
+                            self.proc.wait(timeout=5)
+                        except Exception:
+                            if pgid is not None:
+                                try:
+                                    os.killpg(pgid, signal.SIGKILL)
+                                except OSError:
+                                    pass
                 self.proc.terminate()
                 self.proc.kill()
             except Exception:
@@ -339,7 +358,8 @@ class DesktopBrowser(BaseBrowser):
         self.recording = False
         logging.debug("Stopping browser")
         self.close_browser(job, task)
-        self.restore_hosts()
+        if not getattr(self.options, 'local_cli', False):
+            self.restore_hosts()
         # Clean up the downloads folder in case anything was downloaded
         if platform.system() == 'Linux':
             downloads = os.path.expanduser('~/Downloads')
@@ -680,11 +700,12 @@ class DesktopBrowser(BaseBrowser):
             except Exception:
                 logging.exception('Error terminating ffmpeg')
             self.ffmpeg = None
-        if platform.system() == 'Windows':
-            from .os_util import kill_all
-            kill_all('ffmpeg.exe', True)
-        else:
-            subprocess.call(['killall', '-9', 'ffmpeg'])
+        if not getattr(self.options, 'local_cli', False):
+            if platform.system() == 'Windows':
+                from .os_util import kill_all
+                kill_all('ffmpeg.exe', True)
+            else:
+                subprocess.call(['killall', '-9', 'ffmpeg'])
         if self.ffmpeg_output_thread is not None:
             try:
                 self.ffmpeg_output_thread.join(10)
@@ -738,7 +759,9 @@ class DesktopBrowser(BaseBrowser):
             except Exception:
                 pass
             logging.debug(' '.join(args))
-            self.video_processing = subprocess.Popen(args, close_fds=True)
+            self.video_processing = subprocess.Popen(
+                args, close_fds=True,
+                stdout=sys.stderr if getattr(self.options, 'testout', None) else None)
 
     def on_start_processing(self, task):
         """Start any processing of the captured data"""

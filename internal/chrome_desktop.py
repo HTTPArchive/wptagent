@@ -119,7 +119,8 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
 
     def launch(self, job, task):
         """Launch the browser"""
-        self.install_policy()
+        if not getattr(self.options, 'local_cli', False):
+            self.install_policy()
         args = list(CHROME_COMMAND_LINE_OPTIONS)
         features = list(ENABLE_CHROME_FEATURES)
         disable_features = list(DISABLE_CHROME_FEATURES)
@@ -155,7 +156,7 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
         if 'profile' in task:
             args.append('--user-data-dir="{0}"'.format(task['profile']))
             self.setup_prefs(task['profile'])
-        if self.options.xvfb:
+        if self.options.xvfb or (getattr(self.options, 'headless', False) and platform.system() == 'Linux'):
             args.append('--disable-gpu')
         if self.options.dockerized:
             args.append('--no-sandbox')
@@ -166,7 +167,7 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
             args.append('--enable-features=' + ','.join(features))
         if len(ENABLE_BLINK_FEATURES):
             args.append('--enable-blink-features=' + ','.join(ENABLE_BLINK_FEATURES))
-        if task['running_lighthouse']:
+        if task['running_lighthouse'] or getattr(self.options, 'headless', False):
             args.append('--headless=new')
         
         if 'extensions' in job:
@@ -222,7 +223,7 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
                     task['soft_error'] = False
                 # try launching the browser with no command-line options to
                 # do any one-time startup initialization
-                if count == 1:
+                if count == 1 and not getattr(self.options, 'headless', False) and not getattr(self.options, 'local_cli', False):
                     bare_options = ['--disable-gpu']
                     if self.options.dockerized:
                         bare_options.append('--no-sandbox')
@@ -255,8 +256,9 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
 
     def stream_netlog(self):
         """Read the netlog fifo in a background thread"""
+        fp = open(self.netlog_fifo, 'rt', encoding='utf-8')
         with self.netlog_lock:
-            self.netlog_fp = open(self.netlog_fifo, 'rt', encoding='utf-8')
+            self.netlog_fp = fp
         if self.netlog_fp:
             logging.debug('Netlog fifo connected...')
             with self.netlog_lock:
@@ -314,12 +316,21 @@ class ChromeDesktop(DesktopBrowser, DevtoolsBrowser):
             DevtoolsBrowser.disconnect(self)
         DesktopBrowser.stop(self, job, task)
         # Make SURE the chrome processes are gone
-        if platform.system() == "Linux":
+        if platform.system() == "Linux" and not getattr(self.options, 'local_cli', False):
             subprocess.call(['killall', '-9', 'chrome'])
+        unblock_fifo = False
         with self.netlog_lock:
             if self.netlog_fp is not None:
                 self.netlog_fp.close()
                 self.netlog_fp = None
+            elif self.netlog_thread is not None and self.netlog_fifo is not None:
+                unblock_fifo = True
+        if unblock_fifo:
+            try:
+                fd = os.open(self.netlog_fifo, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
         if self.netlog_thread is not None:
             try:
                 self.netlog_thread.join(30)

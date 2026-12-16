@@ -41,6 +41,7 @@ class ProcessTest(object):
         self.job = job
         self.task = task
         self.job['success'] = False
+        self.httparchive_summary = None
         # Loop through all of the steps from this run
         if 'steps' in self.task:
             for step in self.task['steps']:
@@ -55,6 +56,7 @@ class ProcessTest(object):
     
     def run_processing(self):
         """Run the post-processing for the given test step"""
+        self.httparchive_summary = None
         self.load_data()
         page_data = self.data['pageData']
 
@@ -108,6 +110,17 @@ class ProcessTest(object):
         logging.debug("Preparing to generate HAR")
         if self.options.har or 'gcs_har_upload' in self.job:
             self.generate_har()
+
+        if getattr(self.options, 'testout', None) == 'json':
+            entry = {
+                'run': self.task.get('run', 1),
+                'cached': bool(self.task.get('cached')),
+                'step': self.step_num,
+                'pageData': page_data,
+            }
+            if self.httparchive_summary is not None:
+                entry['httparchive'] = self.httparchive_summary
+            self.task.setdefault('cli_results', []).append(entry)
 
         # TODO: Delete any stand-alone files that were post-processed (keep them as backup for now)
         """
@@ -1025,7 +1038,10 @@ class ProcessTest(object):
                 prefix = '' if self.prefix == '1' else '_' + self.prefix
                 har_filename = os.path.join(self.job['gcs_har_upload']['path'], self.task['id'] + prefix + '.har.gz')
 
-            if needs_upload:
+            if getattr(self.options, 'httparchive', None):
+                self.save_httparchive_data(har, har_filename)
+
+            if needs_upload and not getattr(self.options, 'local_cli', False):
                 if self.job['success'] and 'bq_datastore' in self.job:
                     self.upload_bigquery(har, har_filename, self.job['bq_datastore'])
                 elif 'bq_datastore_failures' in self.job:
@@ -1261,6 +1277,36 @@ class ProcessTest(object):
                 result = response.result()
         except Exception:
             logging.exception('Error writing to bigquery')
+
+    def save_httparchive_data(self, har, file_name):
+        """Run the HTTP Archive HAR transforms and save rows locally as JSON."""
+        logging.debug('Generating local HTTP Archive table rows...')
+        try:
+            import json as stdlib_json
+            from HTTPArchive import httparchive
+
+            pages = httparchive.get_page(file_name, har)
+            requests = httparchive.get_requests(file_name, har)
+            parsed_css = httparchive.get_parsed_css(file_name, har)
+            tables = {
+                'pages': pages if pages is not None else [],
+                'requests': requests if requests is not None else [],
+                'parsed_css': parsed_css if parsed_css is not None else [],
+            }
+            for table, rows in tables.items():
+                out_path = os.path.join(self.task['dir'], '{0}_httparchive_{1}.json'.format(self.prefix, table))
+                payload = stdlib_json.dumps(rows, indent=2, ensure_ascii=False)
+                if sys.version_info >= (3, 0):
+                    payload = payload.encode('utf-8', 'surrogatepass').decode('utf-8', 'replace')
+                with open(out_path, 'wt', encoding='utf-8') as f_out:
+                    f_out.write(payload)
+            self.httparchive_summary = {
+                'pages': tables['pages'],
+                'requests_count': len(tables['requests']),
+                'parsed_css_count': len(tables['parsed_css']),
+            }
+        except Exception:
+            logging.exception('Error generating local HTTP Archive data')
 
     def upload_bigquery(self, har, file_name, datastore):
         """ Upload the processed HAR data to bigquery """

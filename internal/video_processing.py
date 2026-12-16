@@ -116,7 +116,7 @@ class VideoProcessing(object):
                         args.extend(['--thumbsize', str(thumbsize)])
                 except Exception:
                     pass
-            subprocess.call(args)
+            subprocess.call(args, stdout=sys.stderr if getattr(self.options, 'testout', None) else None)
 
     def frames_match(self, image1, image2, crop_region, fuzz_percent, max_differences):
         """Compare video frames"""

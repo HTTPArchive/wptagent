@@ -61,6 +61,12 @@ class WebPageTest(object):
         self.fetch_queue = multiprocessing.JoinableQueue()
         self.fetch_result_queue = multiprocessing.JoinableQueue()
         self.job = None
+        if self.job is not None and self.last_test_result is not None:
+            self.last_test_result['success'] = bool(self.job.get('success'))
+            if self.job.get('error') is not None:
+                self.last_test_result['error'] = self.job['error']
+            if getattr(self.options, 'testoutdir', None):
+                self.last_test_result['outdir'] = os.path.abspath(self.options.testoutdir)
         self.raw_job = None
         self.first_failure = None
         self.is_rebooting = False
@@ -73,6 +79,7 @@ class WebPageTest(object):
         self.extension_session.headers.update({'User-Agent': 'wptagent'})
         self.options = options
         self.last_test_id = None
+        self.last_test_result = None
         self.fps = options.fps
         self.test_run_count = 0
         self.log_formatter = logging.Formatter(fmt="%(asctime)s.%(msecs)03d - %(message)s",
@@ -116,7 +123,7 @@ class WebPageTest(object):
         self.screen_width = None
         self.screen_height = None
         if not self.options.android and not self.options.iOS:
-            if self.options.xvfb:
+            if self.options.xvfb or getattr(self.options, 'headless', False):
                 self.screen_width = 1920
                 self.screen_height = 1200
             elif platform.system() == 'Windows':
@@ -156,7 +163,8 @@ class WebPageTest(object):
             self.load_from_ec2()
         elif self.options.gce:
             self.load_from_gce()
-        self.block_metadata()
+        if not getattr(self.options, 'local_cli', False):
+            self.block_metadata()
         # Set the session authentication options
         if self.auth_name is not None:
             self.session.auth = (self.auth_name, self.auth_password)
@@ -505,10 +513,15 @@ class WebPageTest(object):
 
     def process_job_json(self, test_json):
         """Process the JSON of a test into a job file"""
-        if self.cpu_scale_multiplier is None:
-            self.benchmark_cpu()
+        self.last_test_result = None
         job = test_json
-        self.raw_job = dict(test_json)
+        if job is not None and getattr(self.options, 'nothrottle', False):
+            for key in ('bwIn', 'bwOut', 'latency', 'plr', 'shaperLimit',
+                        'throttle_cpu', 'dtShaper', 'lighthouseThrottle'):
+                job.pop(key, None)
+        if self.cpu_scale_multiplier is None and job is not None and 'throttle_cpu' in job:
+            self.benchmark_cpu()
+        self.raw_job = dict(job) if job is not None else None
         if job is not None:
             try:
                 logging.debug("Job: %s", json.dumps(job))
@@ -560,6 +573,7 @@ class WebPageTest(object):
                 job['disable_video'] = bool(not job['video'] and 'disable_video' in job and job['disable_video'])
                 job['atomic'] = bool('atomic' in job and job['atomic'])
                 job['discard_test_archive'] = bool(
+                    not getattr(self.options, 'testoutdir', None) and
                     'run' not in job and
                     'Test ID' in job and
                     'gcs_test_archive' in job and
@@ -652,6 +666,12 @@ class WebPageTest(object):
         if len(self.work_servers) == 0 and len(self.scheduler_nodes) == 0:
             return None
         job = None
+        if self.job is not None and self.last_test_result is not None:
+            self.last_test_result['success'] = bool(self.job.get('success'))
+            if self.job.get('error') is not None:
+                self.last_test_result['error'] = self.job['error']
+            if getattr(self.options, 'testoutdir', None):
+                self.last_test_result['outdir'] = os.path.abspath(self.options.testoutdir)
         self.raw_job = None
         scheduler_nodes = list(self.scheduler_nodes)
         if len(scheduler_nodes) > 0:
@@ -844,6 +864,7 @@ class WebPageTest(object):
                     test_id = job['Test ID']
                 else:
                     test_id = ''.join(random.choice(string.ascii_uppercase + string.digits) for _ in range(20))
+                self.last_test_id = test_id
                 run = job['current_state']['run']
                 profile_dir = '{0}.{1}.{2:d}'.format(self.profile_dir, test_id, run)
                 task = {'id': test_id,
@@ -944,7 +965,7 @@ class WebPageTest(object):
                                 task['dns_override'].append([domain, "0.0.0.0"])
                 # Load the crypto mining block list
                 crypto_list = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'support', 'adblock', 'nocoin', 'hosts.txt')
-                if os.path.exists(crypto_list):
+                if not getattr(self.options, 'local_cli', False) and os.path.exists(crypto_list):
                     with open(crypto_list, 'rt') as f_in:
                         if 'dns_override' not in task:
                             task['dns_override'] = []
@@ -1433,6 +1454,25 @@ class WebPageTest(object):
             logging.exception('Error backfilling bodies')
         self.profile_end(task, 'wpt.get_bodies')
 
+    def save_local_results(self, files):
+        """Copy result artifacts into --testoutdir when configured."""
+        out_dir = getattr(self.options, 'testoutdir', None)
+        if not out_dir or not files:
+            return
+        out_dir = os.path.abspath(out_dir)
+        if not os.path.isdir(out_dir):
+            os.makedirs(out_dir, exist_ok=True)
+        for item in files:
+            src = item.get('path')
+            name = item.get('name')
+            if src and name and os.path.isfile(src):
+                dest = os.path.join(out_dir, name)
+                parent = os.path.dirname(dest)
+                if parent and not os.path.isdir(parent):
+                    os.makedirs(parent, exist_ok=True)
+                shutil.copy2(src, dest)
+        logging.info('Saved %d result artifacts to %s', len(files), out_dir)
+
     def upload_test_result(self):
         """Upload the full result if the test is not being sharded"""
         if self.is_dead:
@@ -1488,41 +1528,44 @@ class WebPageTest(object):
                         json.dump(self.job['testinfo'], f_out, default=lambda o: '')
                     self.needs_zip.append({'path': json_path, 'name': 'testinfo.json'})
 
-                # Zip the files
-                zip_path = None
-                if len(self.needs_zip):
-                    zip_path = os.path.join(self.workdir, "result.zip")
-                    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED) as zip_file:
-                        for zipitem in self.needs_zip:
-                            logging.debug('Storing %s (%d bytes)', zipitem['name'], os.path.getsize(zipitem['path']))
-                            zip_file.write(zipitem['path'], zipitem['name'])
-                            try:
-                                os.remove(zipitem['path'])
-                            except Exception:
-                                pass
+                self.save_local_results(self.needs_zip)
 
-                # Send the result to WebPageTest
-                data = {'location': self.location,
-                        'pc': self.pc_name,
-                        'testinfo': '1',
-                        'done': '1'}
-                if 'Test ID' in self.job:
-                    data['id'] = self.job['Test ID']
-                if self.key is not None:
-                    data['key'] = self.key
-                if self.instance_id is not None:
-                    data['ec2'] = self.instance_id
-                if self.zone is not None:
-                    data['ec2zone'] = self.zone
-                if self.cpu_pct is not None:
-                    data['cpu'] = '{0:0.2f}'.format(self.cpu_pct)
-                if 'error' in self.job:
-                    data['error'] = self.job['error']
-                uploaded = False
-                if 'work_server' in self.job:
-                    uploaded = self.post_data(self.job['work_server'] + "workdone.php", data, zip_path, 'result.zip')
-                if not uploaded:
-                    self.post_data(self.url + "workdone.php", data, zip_path, 'result.zip')
+                if 'work_server' in self.job or self.url:
+                    # Zip the files
+                    zip_path = None
+                    if len(self.needs_zip):
+                        zip_path = os.path.join(self.workdir, "result.zip")
+                        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED) as zip_file:
+                            for zipitem in self.needs_zip:
+                                logging.debug('Storing %s (%d bytes)', zipitem['name'], os.path.getsize(zipitem['path']))
+                                zip_file.write(zipitem['path'], zipitem['name'])
+                                try:
+                                    os.remove(zipitem['path'])
+                                except Exception:
+                                    pass
+
+                    # Send the result to WebPageTest
+                    data = {'location': self.location,
+                            'pc': self.pc_name,
+                            'testinfo': '1',
+                            'done': '1'}
+                    if 'Test ID' in self.job:
+                        data['id'] = self.job['Test ID']
+                    if self.key is not None:
+                        data['key'] = self.key
+                    if self.instance_id is not None:
+                        data['ec2'] = self.instance_id
+                    if self.zone is not None:
+                        data['ec2zone'] = self.zone
+                    if self.cpu_pct is not None:
+                        data['cpu'] = '{0:0.2f}'.format(self.cpu_pct)
+                    if 'error' in self.job:
+                        data['error'] = self.job['error']
+                    uploaded = False
+                    if 'work_server' in self.job:
+                        uploaded = self.post_data(self.job['work_server'] + "workdone.php", data, zip_path, 'result.zip')
+                    if not uploaded and self.url:
+                        self.post_data(self.url + "workdone.php", data, zip_path, 'result.zip')
             
             # See if the job needs to be posted to a retry pubsub queue
             if self.options.pubsub:
@@ -1573,6 +1616,12 @@ class WebPageTest(object):
                     except Exception:
                         logging.exception('Error sending job to completed queue')
 
+        if self.job is not None and self.last_test_result is not None:
+            self.last_test_result['success'] = bool(self.job.get('success'))
+            if self.job.get('error') is not None:
+                self.last_test_result['error'] = self.job['error']
+            if getattr(self.options, 'testoutdir', None):
+                self.last_test_result['outdir'] = os.path.abspath(self.options.testoutdir)
         self.raw_job = None
         self.needs_zip = []
         # Clean up the work directory
@@ -1647,6 +1696,24 @@ class WebPageTest(object):
             ProcessTest(self.options, self.job, task)
         except Exception:
             logging.exception('Error post-processing test')
+        if getattr(self.options, 'testout', None) == 'json':
+            if self.last_test_result is None:
+                self.last_test_result = {
+                    'id': task['id'],
+                    'url': self.job.get('url'),
+                    'success': False,
+                    'error': None,
+                    'runs': [],
+                }
+            if 'cli_results' in task:
+                self.last_test_result['runs'].extend(task['cli_results'])
+            else:
+                self.last_test_result['runs'].append({
+                    'run': task.get('run', 1),
+                    'cached': bool(task.get('cached')),
+                    'error': task.get('error'),
+                    'pageData': task.get('page_data'),
+                })
         # Stop logging to the file
         if self.log_handler is not None:
             try:
@@ -1713,18 +1780,20 @@ class WebPageTest(object):
                             self.needs_zip.append({'path': filepath, 'name': filename})
                 # Zip the files
                 if len(self.needs_zip) and 'run' in self.job:
-                    zip_path = os.path.join(task['dir'], "result.zip")
-                    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED) as zip_file:
-                        for zipitem in self.needs_zip:
-                            logging.debug('Storing %s (%d bytes)', zipitem['name'], os.path.getsize(zipitem['path']))
-                            zip_file.write(zipitem['path'], zipitem['name'])
-                            try:
-                                os.remove(zipitem['path'])
-                            except Exception:
-                                pass
+                    self.save_local_results(self.needs_zip)
+                    if 'work_server' in self.job or self.url:
+                        zip_path = os.path.join(task['dir'], "result.zip")
+                        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED) as zip_file:
+                            for zipitem in self.needs_zip:
+                                logging.debug('Storing %s (%d bytes)', zipitem['name'], os.path.getsize(zipitem['path']))
+                                zip_file.write(zipitem['path'], zipitem['name'])
+                                try:
+                                    os.remove(zipitem['path'])
+                                except Exception:
+                                    pass
                     self.needs_zip = []
             # Post the workdone event for the task (with the zip attached)
-            if 'run' in self.job:
+            if 'run' in self.job and ('work_server' in self.job or self.url):
                 if task['done']:
                     data['done'] = '1'
                 if task['error'] is not None:

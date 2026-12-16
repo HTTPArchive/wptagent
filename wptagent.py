@@ -46,6 +46,105 @@ except BaseException:
     except BaseException:
         import json
 
+HTTPARCHIVE_PROFILES = {
+    'desktop': {
+        'layout': 'Desktop',
+        'id_prefix': 'Dx',
+        'crawl_prefix': 'chrome',
+        'job': {
+            'priority': 0,
+            'fvonly': 1,
+            'run_time_limit': 300,
+            'timeline': 1,
+            'Capture Video': 1,
+            'runs': 1,
+            'browser': 'Chrome',
+            'lighthouse': 1,
+            'lighthouseTrace': 1,
+            'v8rcs': 1,
+            'bodies': 1,
+            'axe': 0,
+            'browser_width': 1920,
+            'browser_height': 1080,
+            'locationText': 'Google Cloud - US',
+        },
+    },
+    'mobile': {
+        'layout': 'Mobile',
+        'id_prefix': 'Mx',
+        'crawl_prefix': 'android',
+        'job': {
+            'priority': 0,
+            'fvonly': 1,
+            'run_time_limit': 300,
+            'timeline': 1,
+            'Capture Video': 1,
+            'runs': 1,
+            'bwIn': 9000,
+            'bwOut': 9000,
+            'latency': 170,
+            'browser': 'Chrome',
+            'mobile': 1,
+            'lighthouse': 1,
+            'lighthouseTrace': 1,
+            'v8rcs': 1,
+            'bodies': 1,
+            'axe': 0,
+            'throttle_cpu': 8,
+            'dpr': 3,
+            'width': 360,
+            'height': 512,
+            'uastring': 'Mozilla/5.0 (Linux; Android 8.1.0; Moto G (4)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.60 Mobile Safari/537.36',
+            'locationText': 'Google Cloud - US',
+        },
+    },
+}
+
+LOCAL_CLI_STRIP_KEYS = (
+    'bq_datastore',
+    'bq_datastore_failures',
+    'gcs_test_archive',
+    'beanstalk_retry_queue',
+    'beanstalk_completed_queue',
+    'pubsub_retry_queue',
+    'pubsub_completed_queue',
+    'work_server',
+    'work_servers',
+    'profile_data',
+)
+
+
+def build_httparchive_job(profile_name, url=None):
+    """Build a job payload matching HTTPArchive/crawl submission format."""
+    from datetime import datetime, timezone
+    profile = HTTPARCHIVE_PROFILES[profile_name]
+    now = datetime.now(tz=timezone.utc)
+    test_id = '{0}_{1}0_1'.format(now.strftime('%y%m%d'), profile['id_prefix'])
+    crawl_name = now.strftime(profile['crawl_prefix'] + '-%b_1_%Y')
+    job = {
+        'Test ID': test_id,
+        'url': url,
+        'metadata': {
+            'rank': 1000,
+            'page_id': 1,
+            'tested_url': url,
+            'layout': profile['layout'],
+            'crawl_depth': 0,
+            'link_depth': 0,
+            'root_page_id': 1,
+            'root_page_url': url,
+            'root_page_test_id': test_id,
+        },
+        # Path is only used locally to derive crawl date and client name.
+        'gcs_har_upload': {
+            'path': 'crawls/' + crawl_name,
+        },
+        'pubsub_completed_metrics': ['crawl_links'],
+    }
+    job.update(profile['job'])
+    return job
+
+
 class WPTAgent(object):
     """Main agent workflow"""
     def __init__(self, options, browsers):
@@ -208,18 +307,33 @@ class WPTAgent(object):
                         if self.options.testurl or self.options.testspec:
                             done = True
                             try:
-                                test_json = {}
+                                if getattr(self.options, 'httparchive', None):
+                                    test_json = build_httparchive_job(self.options.httparchive, self.options.testurl)
+                                else:
+                                    test_json = {}
                                 if self.options.testspec:
                                     with open(self.options.testspec, 'rt') as f_in:
-                                        test_json = json.load(f_in)
+                                        test_json.update(json.load(f_in))
                                 if self.options.testurl:
                                     test_json['url'] = self.options.testurl
+                                if getattr(self.options, 'httparchive', None) and test_json.get('url') and isinstance(test_json.get('metadata'), dict):
+                                    if not test_json['metadata'].get('tested_url') or self.options.testurl:
+                                        test_json['metadata']['tested_url'] = test_json['url']
+                                    if not test_json['metadata'].get('root_page_url') or self.options.testurl:
+                                        test_json['metadata']['root_page_url'] = test_json['url']
                                 if self.options.browser:
                                     test_json['browser'] = self.options.browser
+                                if getattr(self.options, 'nolighthouse', False):
+                                    test_json['lighthouse'] = 0
                                 if 'runs' not in test_json:
                                     test_json['runs'] = self.options.testruns
                                 if 'fvonly' not in test_json:
                                     test_json['fvonly'] = not self.options.testrv
+                                if getattr(self.options, 'local_cli', False):
+                                    for key in LOCAL_CLI_STRIP_KEYS:
+                                        test_json.pop(key, None)
+                                    if isinstance(test_json.get('gcs_har_upload'), dict):
+                                        test_json['gcs_har_upload'].pop('bucket', None)
                                 self.job = self.wpt.process_job_json(test_json)
                             except Exception:
                                 logging.exception('Error processing test options')
@@ -243,7 +357,7 @@ class WPTAgent(object):
                     self.task['error'] = 'Unhandled exception preparing test: '\
                         '{0}'.format(msg)
                 logging.exception("Unhandled exception: %s", msg)
-                traceback.print_exc(file=sys.stdout)
+                traceback.print_exc(file=sys.stderr if self.options.testout else sys.stdout)
                 if browser is not None:
                     browser.on_stop_capture(None)
                     browser.on_stop_recording(None)
@@ -342,9 +456,12 @@ class WPTAgent(object):
                                 (self.task['error'] is None or self.task['soft_error']) and \
                                 'lighthouse' in self.job and self.job['lighthouse']:
                             if self.should_run_lighthouse(self.task):
-                                self.task['running_lighthouse'] = True
-                                self.wpt.running_another_test(self.task)
-                                self.run_single_test()
+                                if getattr(self.options, 'local_cli', False) and getattr(shutil, 'which', None) and not shutil.which('lighthouse'):
+                                    logging.warning('Lighthouse CLI not found in PATH; skipping Lighthouse test')
+                                else:
+                                    self.task['running_lighthouse'] = True
+                                    self.wpt.running_another_test(self.task)
+                                    self.run_single_test()
                         elapsed = monotonic() - start
                         logging.debug('Test run time: %0.3f sec', elapsed)
                     except Exception as err:
@@ -354,7 +471,7 @@ class WPTAgent(object):
                         self.task['error'] = 'Unhandled exception running test: '\
                             '{0}'.format(msg)
                         logging.exception("Unhandled exception running test: %s", msg)
-                        traceback.print_exc(file=sys.stdout)
+                        traceback.print_exc(file=sys.stderr if self.options.testout else sys.stdout)
                     self.wpt.upload_task_result(self.task)
                     # Set up for the next run
                     self.task = self.wpt.get_task(self.job)
@@ -389,6 +506,15 @@ class WPTAgent(object):
                 print("{}".format(test_id))
             elif self.options.testout == 'url' and self.options.server is not None:
                 print("{0}result/{1}/".format(self.options.server[:-5], test_id))
+            elif self.options.testout == 'json':
+                import json as stdlib_json
+                result = self.wpt.last_test_result
+                if result is None:
+                    result = {'id': test_id, 'error': 'No test result'}
+                payload = stdlib_json.dumps(result, ensure_ascii=False)
+                if sys.version_info >= (3, 0):
+                    payload = payload.encode('utf-8', 'surrogatepass').decode('utf-8', 'replace')
+                print(payload, flush=True)
 
     def run_single_test(self):
         """Run a single test run"""
@@ -430,7 +556,7 @@ class WPTAgent(object):
                 self.task['error'] = 'Unhandled exception in test run: '\
                     '{0}'.format(msg)
                 logging.exception("Unhandled exception in test run: %s", msg)
-                traceback.print_exc(file=sys.stdout)
+                traceback.print_exc(file=sys.stderr if self.options.testout else sys.stdout)
             self.browser.stop(self.job, self.task)
             # Delete the browser profile if needed
             if self.task['cached'] or self.job['fvonly']:
@@ -516,7 +642,7 @@ class WPTAgent(object):
             with open(self.options.alive, 'a'):
                 os.utime(self.options.alive, None)
 
-    def requires(self, module, module_name=None):
+    def requires(self, module, module_name=None, optional=False):
         """Try importing a module and installing it if it isn't available"""
         ret = False
         if module_name is None:
@@ -539,7 +665,7 @@ class WPTAgent(object):
                     ret = True
                 except ImportError:
                     pass
-            elif _in_virtualenv():
+            elif _in_virtualenv() and not getattr(self.options, 'local_cli', False):
                 logging.debug('Trying to install %s...', module_name)
                 try:
                     subprocess.call([sys.executable, '-m', 'pip', 'install',
@@ -552,10 +678,11 @@ class WPTAgent(object):
                 except Exception:
                     pass
         if not ret:
+            log_fn = logging.debug if optional else logging.error
             if (sys.version_info >= (3, 0)):
-                logging.error("Missing {0} module. Please run 'pip3 install {1}'".format(module, module_name))
+                log_fn("Missing {0} module. Please run 'pip3 install {1}'".format(module, module_name))
             else:
-                logging.error("Missing {0} module. Please run 'pip install {1}'".format(module, module_name))
+                log_fn("Missing {0} module. Please run 'pip install {1}'".format(module, module_name))
         return ret
 
     def startup(self, detected_browsers):
@@ -569,12 +696,17 @@ class WPTAgent(object):
             else:
                 self.options.alive = os.path.join(os.path.dirname(__file__), 'wptagent.alive')
         self.alive()
+        local_cli = getattr(self.options, 'local_cli', False)
+        headless = getattr(self.options, 'headless', False)
         ret = self.requires('dns', 'dnspython') and ret
-        ret = self.requires('monotonic') and ret
+        if sys.version_info < (3, 0):
+            ret = self.requires('monotonic') and ret
         ret = self.requires('PIL', 'pillow') and ret
         ret = self.requires('psutil') and ret
         ret = self.requires('requests') and ret
-        if platform.system() == 'Darwin':
+        if getattr(self.options, 'httparchive', None):
+            ret = self.requires('dateutil', 'python-dateutil') and ret
+        if platform.system() == 'Darwin' and not headless:
             ret = self.requires('AppKit', 'PyObjC') and ret
         if not self.options.android and not self.options.iOS:
             ret = self.requires('tornado') and ret
@@ -589,14 +721,14 @@ class WPTAgent(object):
             ret = self.requires('selenium')
 
         # Optional imports
-        self.requires('ujson')
-        self.requires('fontTools', 'fonttools')
-        self.requires('pytz')
-        self.requires('tzlocal')
+        self.requires('ujson', optional=True)
+        self.requires('fontTools', 'fonttools', optional=True)
+        self.requires('pytz', optional=True)
+        self.requires('tzlocal', optional=True)
 
         # Try patching ws4py with a faster lib
         try:
-            self.requires('wsaccel')
+            self.requires('wsaccel', optional=True)
             import wsaccel
             wsaccel.patch_ws4py()
         except Exception:
@@ -620,14 +752,14 @@ class WPTAgent(object):
             logging.critical("Missing mogrify utility. Please install ImageMagick and make sure it is in the path.")
             ret = False
 
-        if platform.system() == "Linux":
+        if platform.system() == "Linux" and not local_cli:
             try:
                 subprocess.check_output(['traceroute', '--version'])
             except Exception:
                 logging.debug("Traceroute is missing, installing...")
                 subprocess.call(['sudo', 'apt', '-yq', 'install', 'traceroute'])
 
-        if not self.options.android and not self.options.iOS and 'Firefox' in detected_browsers:
+        if not self.options.android and not self.options.iOS and not local_cli and 'Firefox' in detected_browsers:
             try:
                 subprocess.check_output(['geckodriver', '-V'])
             except Exception:
@@ -636,10 +768,10 @@ class WPTAgent(object):
 
         # If we are on Linux and there is no display, enable xvfb by default
         if platform.system() == "Linux" and not self.options.android and \
-                not self.options.iOS and 'DISPLAY' not in os.environ:
+                not self.options.iOS and not headless and 'DISPLAY' not in os.environ:
             self.options.xvfb = True
 
-        if self.options.xvfb:
+        if self.options.xvfb and not headless:
             ret = self.requires('xvfbwrapper') and ret
             if ret:
                 from xvfbwrapper import Xvfb
@@ -647,7 +779,7 @@ class WPTAgent(object):
                 self.xvfb.start()
 
         # Figure out which display to capture from
-        if not self.options.android and not self.options.iOS:
+        if not self.options.android and not self.options.iOS and not headless:
             if platform.system() == "Linux" and 'DISPLAY' in os.environ:
                 logging.debug('Display: %s', os.environ['DISPLAY'])
                 self.capture_display = os.environ['DISPLAY']
@@ -663,11 +795,11 @@ class WPTAgent(object):
             elif platform.system() == "Windows":
                 self.capture_display = 'desktop'
             if self.capture_display is None:
-                logging.critical('No capture display available')
+                logging.critical('No capture display available (pass --headless to run without display capture)')
                 ret = False
 
         # Fix Lighthouse install permissions
-        if platform.system() != "Windows":
+        if platform.system() != "Windows" and not local_cli:
             from internal.os_util import run_elevated
             run_elevated('chmod', '-R 777 ~/.config/configstore/')
             try:
@@ -678,7 +810,7 @@ class WPTAgent(object):
 
         # Check for Node 18+
         if self.get_node_version() < 18.0:
-            if platform.system() == "Linux":
+            if platform.system() == "Linux" and not local_cli:
                 # This only works on debian-based systems
                 logging.debug('Updating Node.js to 18.x')
                 subprocess.call('sudo apt -y install curl dirmngr apt-transport-https lsb-release ca-certificates', shell=True)
@@ -1139,29 +1271,39 @@ def find_browsers(options):
         safari_path = '/Applications/Safari.app/Contents/MacOS/Safari'
         if 'Safari' not in browsers and os.path.isfile(safari_path):
             browsers['Safari'] = {'exe': safari_path, 'type': 'Safari'}
-            # Make sure safaridriver is enabled
-            try:
-                subprocess.call(['sudo', 'safaridriver', '--enable'])
-            except Exception:
-                logging.exception('Error starting safaridriver')
+            # Make sure safaridriver is enabled unless a different browser was requested locally
+            if not (getattr(options, 'local_cli', False) and options.browser and options.browser.lower() != 'safari'):
+                try:
+                    subprocess.call(['sudo', 'safaridriver', '--enable'])
+                except Exception:
+                    logging.exception('Error starting safaridriver')
         # Get a list of all of the iOS simulator devices available
-        try:
-            logging.debug('Scanning for iOS simulator devices...')
-            out = subprocess.check_output(['xcrun', 'simctl', 'list', '--json', 'devices', 'available'], universal_newlines=True)
-            if out:
-                devices = json.loads(out)
-                if 'devices' in devices:
-                    for runtime in devices['devices']:
-                        if runtime.find('.iOS-') >= 0:
-                            for device in devices['devices'][runtime]:
-                                if 'name' in device:
-                                    if device['name'] not in browsers:
-                                        browsers[device['name']] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device}
-                                        browsers[device['name'] + ' (simulator)'] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device}
-                                        browsers[device['name'] + ' - Landscape'] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device, 'rotate': True}
-                                        browsers[device['name'] + ' (simulator) - Landscape'] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device, 'rotate': True}
-        except Exception:
-            logging.exception('iOS Simulator devices unavailable')
+        need_simulators = not (getattr(options, 'local_cli', False) and options.browser and
+                               options.browser.lower() in {k.lower() for k in browsers})
+        if need_simulators:
+            try:
+                logging.debug('Scanning for iOS simulator devices...')
+                out = subprocess.check_output(['xcrun', 'simctl', 'list', '--json', 'devices', 'available'], universal_newlines=True)
+                if out:
+                    devices = json.loads(out)
+                    if 'devices' in devices:
+                        for runtime in devices['devices']:
+                            if runtime.find('.iOS-') >= 0:
+                                for device in devices['devices'][runtime]:
+                                    if 'name' in device:
+                                        if device['name'] not in browsers:
+                                            browsers[device['name']] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device}
+                                            browsers[device['name'] + ' (simulator)'] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device}
+                                            browsers[device['name'] + ' - Landscape'] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device, 'rotate': True}
+                                            browsers[device['name'] + ' (simulator) - Landscape'] = {'type': 'iOS Simulator', 'runtime': runtime, 'device': device, 'rotate': True}
+            except Exception:
+                logging.exception('iOS Simulator devices unavailable')
+
+    if getattr(options, 'local_cli', False) and options.browser:
+        wanted = options.browser.lower()
+        browsers = {k: v for k, v in browsers.items() if k.lower() == wanted}
+        if not browsers:
+            logging.critical("Requested browser '%s' was not found.", options.browser)
 
     logging.debug('Detected Browsers:')
     for browser in browsers:
@@ -1293,7 +1435,7 @@ def main():
                         help="Do not wait for system idle at any point.")
     parser.add_argument('--collectversion', action='store_true', default=False,
                         help="Collection browser versions and submit to controller.")
-    parser.add_argument('--healthcheckport', type=int, default=8889, help='Run a HTTP health check server on the given port.')
+    parser.add_argument('--healthcheckport', type=int, default=None, help='Run a HTTP health check server on the given port (defaults to 8889, or 0 for local CLI runs).')
     parser.add_argument('--har', action='store_true', default=False,
                         help="Generate a per-run HAR file as part of the test result (defaults to False).")
     parser.add_argument('--maxcpuscale', type=int, default=2,
@@ -1400,8 +1542,47 @@ def main():
     parser.add_argument('--testout', help="Output format (CLI). Valid options are id, url or json")
     parser.add_argument('--testruns', type=int, default=1, help="Number of test runs (CLI - defaults to 1).")
     parser.add_argument('--testrv', action='store_true', default=False, help="Include Repeat View tests (CLI - defaults to False).")
+    parser.add_argument('--headless', action='store_true', default=False,
+                        help="Run desktop Chrome in headless mode (--headless=new) without display capture.")
+    parser.add_argument('--nothrottle', action='store_true', default=False,
+                        help="Disable all network and CPU throttling (ignores job throttling fields and Lighthouse throttling).")
+    parser.add_argument('--httparchive', nargs='?', const='desktop', default=None,
+                        choices=['desktop', 'mobile'],
+                        help="Emulate an HTTP Archive crawl job locally (desktop or mobile, defaults to desktop) "
+                             "without uploading to GCS or BigQuery.")
+    parser.add_argument('--nolighthouse', action='store_true', default=False,
+                        help="Skip Lighthouse even if enabled by the test spec or --httparchive.")
     parser.add_argument('--alertsize', action='store_true', default=False, help="Alerts on large result file size(logging/alerts.log)")
     options, _ = parser.parse_known_args()
+
+    if options.httparchive and not (options.testurl or options.testspec):
+        parser.error('--httparchive requires --testurl or --testspec')
+
+    options.local_cli = bool((options.testurl or options.testspec) and
+                             not options.server and
+                             not options.pubsub and
+                             not options.beanstalk)
+    if options.healthcheckport is None:
+        options.healthcheckport = 0 if options.local_cli else 8889
+    if options.local_cli:
+        if options.shaper is None:
+            options.shaper = 'none'
+        if options.shaper == 'none':
+            options.nothrottle = True
+        options.noidle = True
+        if options.httparchive:
+            options.har = True
+        if not options.browser:
+            if options.testspec and os.path.isfile(options.testspec):
+                try:
+                    with open(options.testspec, 'rt') as f_in:
+                        spec = json.load(f_in)
+                    if isinstance(spec, dict) and spec.get('browser'):
+                        options.browser = spec['browser']
+                except Exception:
+                    pass
+            if not options.browser:
+                options.browser = 'Chrome'
 
     # Make sure we are running python 2.7.11 or newer (required for Windows 8.1)
     if sys.version_info[0] < 3:
@@ -1426,6 +1607,8 @@ def main():
 
     # Set up logging
     setup_logging(options.verbose, options.logformat, options.log)
+    if options.local_cli and not options.testoutdir and not options.testout:
+        logging.warning("Neither --testoutdir nor --testout specified; test artifacts will not be saved.")
 
     if options.ec2 or options.gce:
         upgrade_pip_modules()
@@ -1454,6 +1637,8 @@ def main():
         logging.critical("Running agent, hit Ctrl+C to exit")
         agent.run_testing()
         logging.critical("Done")
+    elif options.local_cli:
+        exit(1)
     agent = None
 
 
