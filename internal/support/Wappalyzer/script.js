@@ -174,13 +174,151 @@
     return wptResult;
   }
 
+  function toScalar(value) {
+    return typeof value === 'string' || typeof value === 'number'
+      ? value
+      : !!value
+  }
+
+  // Returns null (no '*'), false (invalid '*'), or the non-empty trailing prefix.
+  // Prefix matching inspects enumerable own properties only.
+  function getPropertyWildcard(property) {
+    const idx = property.indexOf('*')
+    if (idx === -1) {
+      return null
+    }
+    if (idx !== property.length - 1) {
+      return false
+    }
+    const prefix = property.slice(0, -1)
+    return prefix.length ? prefix : false
+  }
+
+  function getChainWildcard(chain) {
+    const idx = chain.indexOf('*')
+    if (idx === -1) {
+      return null
+    }
+    if (idx !== chain.length - 1) {
+      return false
+    }
+    const parts = chain.split('.')
+    const prefix = parts.pop().slice(0, -1)
+    return prefix.length ? { parentParts: parts, prefix } : false
+  }
+
+  function getOwnKeys(obj, cache) {
+    let keys = cache.get(obj)
+    if (!keys) {
+      try {
+        keys = Object.keys(obj)
+      } catch (error) {
+        keys = []
+      }
+      cache.set(obj, keys)
+    }
+    return keys
+  }
+
+  function recordBestWildcard(wildcardBest, key, detections) {
+    for (const detection of detections) {
+      const prev = wildcardBest.get(key)
+      if (
+        !prev ||
+        detection.pattern.confidence > prev.pattern.confidence ||
+        (detection.pattern.confidence === prev.pattern.confidence &&
+          (detection.version || '').length > (prev.version || '').length)
+      ) {
+        wildcardBest.set(key, detection)
+      }
+    }
+  }
+
   function getJs(technologies) {
+    let keysCache = null
+
     return technologies
       .filter(({ js }) => Object.keys(js).length)
-      .map(({ name, js }) => ({ name, chains: Object.keys(js) }))
-      .reduce((technologies, { name, chains }) => {
-        chains.forEach((chain) => {
-          chain = chain.replace(/\[([^\]]+)\]/g, '.$1')
+      .map(({ name, js }) => ({ name, js, chains: Object.keys(js) }))
+      .reduce((technologies, { name, js, chains }) => {
+        chains.forEach((rawChain) => {
+          const rawWildcard = getChainWildcard(rawChain)
+          if (rawWildcard === false) {
+            return
+          }
+
+          const chain = rawChain.replace(/\[([^\]]+)\]/g, '.$1')
+          const wildcard = rawWildcard ? getChainWildcard(chain) : null
+
+          if (wildcard === false) {
+            return
+          }
+
+          if (wildcard) {
+            let target = window
+            try {
+              for (const method of wildcard.parentParts) {
+                if (
+                  target &&
+                  (typeof target === 'object' ||
+                    typeof target === 'function') &&
+                  Object.prototype.hasOwnProperty.call(target, method)
+                ) {
+                  target = target[method]
+                } else {
+                  target = '__UNDEFINED__'
+                  break
+                }
+              }
+            } catch (error) {
+              target = '__UNDEFINED__'
+            }
+
+            if (
+              target === '__UNDEFINED__' ||
+              !target ||
+              (typeof target !== 'object' && typeof target !== 'function')
+            ) {
+              return
+            }
+
+            if (!keysCache) {
+              keysCache = new WeakMap()
+            }
+
+            const patterns = js[rawChain]
+            const existenceOnly =
+              Array.isArray(patterns) &&
+              patterns.length > 0 &&
+              patterns.every((pattern) => pattern && pattern.value === '')
+            const seen = existenceOnly ? null : new Set()
+
+            for (const key of getOwnKeys(target, keysCache)) {
+              if (!key.startsWith(wildcard.prefix)) {
+                continue
+              }
+
+              let value
+              try {
+                value = target[key]
+              } catch (error) {
+                continue
+              }
+
+              const scalar = toScalar(value)
+              if (existenceOnly) {
+                technologies.push({ name, chain: rawChain, value: scalar })
+                break
+              }
+
+              if (!seen.has(scalar)) {
+                seen.add(scalar)
+                technologies.push({ name, chain: rawChain, value: scalar })
+              }
+            }
+
+            return
+          }
 
           const value = chain
             .split('.')
@@ -197,11 +335,8 @@
           if (value !== '__UNDEFINED__') {
             technologies.push({
               name,
-              chain,
-              value:
-                typeof value === 'string' || typeof value === 'number'
-                  ? value
-                  : !!value,
+              chain: rawChain,
+              value: toScalar(value),
             })
           }
         })
@@ -211,26 +346,35 @@
   }
   
   function analyzeJS(js, technologies) {
-    return js
-      .map(({ name, chain, value }) => {
-        return Wappalyzer.analyzeManyToMany(
-          technologies.find(({ name: _name }) => name === _name),
-          'js',
-          { [chain]: [value] }
-        )
-      })
-      .flat()
+    const results = []
+    const wildcardBest = new Map()
+
+    js.forEach(({ name, chain, value }) => {
+      const detections = Wappalyzer.analyzeManyToMany(
+        technologies.find(({ name: _name }) => name === _name),
+        'js',
+        { [chain]: [value] }
+      )
+
+      if (getChainWildcard(chain)) {
+        recordBestWildcard(wildcardBest, `${name}\0${chain}`, detections)
+      } else {
+        for (const detection of detections) {
+          results.push(detection)
+        }
+      }
+    })
+
+    wildcardBest.forEach((detection) => results.push(detection))
+    return results
   }
 
   function getDom(technologies) {
+    let keysCache = null
+
     return technologies
       .filter(({ dom }) => dom && dom.constructor === Object)
       .reduce((technologies, { name, dom }) => {
-        const toScalar = (value) =>
-          typeof value === 'string' || typeof value === 'number'
-            ? value
-            : !!value
-
         Object.keys(dom).forEach((selector) => {
           let nodes = []
 
@@ -245,7 +389,31 @@
           }
 
           dom[selector].forEach(({ exists, text, properties, attributes }) => {
-            nodes.forEach((node) => {
+            const propKeys = properties ? Object.keys(properties) : null
+            const matchedWildcardProps = new Set()
+            const seenWildcardValues = new Map()
+            const wildcardOnly =
+              !exists &&
+              !text &&
+              !attributes &&
+              propKeys &&
+              propKeys.length > 0 &&
+              propKeys.every(
+                (property) =>
+                  Boolean(getPropertyWildcard(property)) &&
+                  Boolean(
+                    properties[property] && properties[property].value === ''
+                  )
+              )
+
+            for (const node of nodes) {
+              if (
+                wildcardOnly &&
+                matchedWildcardProps.size === propKeys.length
+              ) {
+                break
+              }
+
               if (exists) {
                 technologies.push({
                   name,
@@ -267,7 +435,73 @@
               }
 
               if (properties) {
-                Object.keys(properties).forEach((property) => {
+                propKeys.forEach((property) => {
+                  const wildcard = getPropertyWildcard(property)
+                  if (wildcard === false) {
+                    return
+                  }
+
+                  if (wildcard) {
+                    if (matchedWildcardProps.has(property)) {
+                      return
+                    }
+
+                    if (!keysCache) {
+                      keysCache = new WeakMap()
+                    }
+
+                    const existenceOnly = Boolean(
+                      properties[property] && properties[property].value === ''
+                    )
+
+                    for (const key of getOwnKeys(node, keysCache)) {
+                      if (!key.startsWith(wildcard)) {
+                        continue
+                      }
+
+                      let value
+                      try {
+                        value = node[key]
+                      } catch (error) {
+                        continue
+                      }
+
+                      if (typeof value === 'undefined') {
+                        continue
+                      }
+
+                      const scalar = toScalar(value)
+                      if (existenceOnly) {
+                        matchedWildcardProps.add(property)
+                        technologies.push({
+                          name,
+                          selector,
+                          property,
+                          value: scalar,
+                        })
+                        break
+                      }
+
+                      let seen = seenWildcardValues.get(property)
+                      if (!seen) {
+                        seen = new Set()
+                        seenWildcardValues.set(property, seen)
+                      }
+
+                      if (!seen.has(scalar)) {
+                        seen.add(scalar)
+                        technologies.push({
+                          name,
+                          selector,
+                          property,
+                          value: scalar,
+                        })
+                      }
+                    }
+
+                    return
+                  }
+
                   if (Object.prototype.hasOwnProperty.call(node, property)) {
                     const value = node[property]
 
@@ -297,7 +531,7 @@
                   }
                 })
               }
-            })
+            }
           })
         })
 
@@ -306,35 +540,54 @@
   }
 
   function analyzeDom(dom, technologies) {
-    return dom
-      .map(({ name, selector, exists, text, property, attribute, value }) => {
-        const technology = technologies.find(({ name: _name }) => name === _name)
-  
-        if (typeof exists !== 'undefined') {
-          return Wappalyzer.analyzeManyToMany(technology, 'dom.exists', {
-            [selector]: [''],
-          })
-        }
-  
-        if (typeof text !== 'undefined') {
-          return Wappalyzer.analyzeManyToMany(technology, 'dom.text', {
-            [selector]: [text],
-          })
-        }
-  
-        if (typeof property !== 'undefined') {
-          return Wappalyzer.analyzeManyToMany(technology, `dom.properties.${property}`, {
+    const results = []
+    const wildcardBest = new Map()
+
+    dom.forEach(({ name, selector, exists, text, property, attribute, value }) => {
+      const technology = technologies.find(({ name: _name }) => name === _name)
+      let detections = []
+
+      if (typeof exists !== 'undefined') {
+        detections = Wappalyzer.analyzeManyToMany(technology, 'dom.exists', {
+          [selector]: [''],
+        })
+      } else if (typeof text !== 'undefined') {
+        detections = Wappalyzer.analyzeManyToMany(technology, 'dom.text', {
+          [selector]: [text],
+        })
+      } else if (typeof property !== 'undefined') {
+        detections = Wappalyzer.analyzeManyToMany(
+          technology,
+          `dom.properties.${property}`,
+          {
             [selector]: [value],
-          })
+          }
+        )
+        if (getPropertyWildcard(property)) {
+          recordBestWildcard(
+            wildcardBest,
+            `${name}\0${selector}\0${property}`,
+            detections
+          )
+          return
         }
-  
-        if (typeof attribute !== 'undefined') {
-          return Wappalyzer.analyzeManyToMany(technology, `dom.attributes.${attribute}`, {
+      } else if (typeof attribute !== 'undefined') {
+        detections = Wappalyzer.analyzeManyToMany(
+          technology,
+          `dom.attributes.${attribute}`,
+          {
             [selector]: [value],
-          })
-        }
-      })
-      .flat()
+          }
+        )
+      }
+
+      for (const detection of detections) {
+        results.push(detection)
+      }
+    })
+
+    wildcardBest.forEach((detection) => results.push(detection))
+    return results
   }
 
   return runWappalyzer();
