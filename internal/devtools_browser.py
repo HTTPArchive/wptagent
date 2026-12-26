@@ -678,8 +678,10 @@ class DevtoolsBrowser(object):
             custom_metrics = {}
             state = {
                 'requests': None,
+                'requests_uploaded': False,
                 'dns_info': None,
                 'bodies': None,
+                'bodies_uploaded': False,
                 'cookies': None,
                 'accessibility_tree': None
             }
@@ -700,8 +702,19 @@ class DevtoolsBrowser(object):
                 if custom_script.find('$WPT_REQUESTS') >= 0:
                     if state['requests'] is None:
                         state['requests'] = self.get_sorted_requests_json(False)
+                    if state['requests'] and len(state['requests']) > 100000000:
+                        logging.debug('Skipping %s. $WPT_REQUESTS length is %d', name, len(state['requests']))
+                        return None
                     try:
-                        custom_script = custom_script.replace('$WPT_REQUESTS', state['requests'])
+                        if self.devtools is not None:
+                            if not state['requests_uploaded']:
+                                self.devtools.execute_js(
+                                    'globalThis.__wptRequestsJson = ' + json.dumps(state['requests']) + '; true;'
+                                )
+                                state['requests_uploaded'] = True
+                            custom_script = custom_script.replace('$WPT_REQUESTS', '(JSON.parse(globalThis.__wptRequestsJson))')
+                        else:
+                            custom_script = custom_script.replace('$WPT_REQUESTS', state['requests'])
                     except Exception:
                         logging.exception('Error substituting request data into custom script')
                 if custom_script.find('$WPT_DNS') >= 0:
@@ -717,8 +730,19 @@ class DevtoolsBrowser(object):
                 if custom_script.find('$WPT_BODIES') >= 0:
                     if state['bodies'] is None:
                         state['bodies'] = self.get_sorted_requests_json(True)
+                    if state['bodies'] and len(state['bodies']) > 100000000:
+                        logging.debug('Skipping %s. $WPT_BODIES length is %d', name, len(state['bodies']))
+                        return None
                     try:
-                        custom_script = custom_script.replace('$WPT_BODIES', state['bodies'])
+                        if self.devtools is not None:
+                            if not state['bodies_uploaded']:
+                                self.devtools.execute_js(
+                                    'globalThis.__wptBodiesJson = ' + json.dumps(state['bodies']) + '; true;'
+                                )
+                                state['bodies_uploaded'] = True
+                            custom_script = custom_script.replace('$WPT_BODIES', '(JSON.parse(globalThis.__wptBodiesJson))')
+                        else:
+                            custom_script = custom_script.replace('$WPT_BODIES', state['bodies'])
                     except Exception:
                         logging.exception('Error substituting request data with bodies into custom script')
                 if custom_script.find('$WPT_COOKIES') >= 0:
@@ -767,21 +791,33 @@ class DevtoolsBrowser(object):
                 for name in sorted_names:
                     custom_metrics[name] = None
             else:
-                serial_names = [n for n in sorted_names if n.startswith('00_')]
-                batch_names = [n for n in sorted_names if not n.startswith('00_')]
+                try:
+                    serial_names = [n for n in sorted_names if n.startswith('00_')]
+                    batch_names = [n for n in sorted_names if not n.startswith('00_')]
 
-                # Run 00_* setup/reset metrics serially first before overlapping the rest
-                for name in serial_names:
-                    script = prepare_custom_script(name)
-                    custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
+                    # Run 00_* setup/reset metrics serially first before overlapping the rest
+                    for name in serial_names:
+                        script = prepare_custom_script(name)
+                        custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
 
-                if batch_names:
-                    batch_iter = ((name, prepare_custom_script(name)) for name in batch_names)
-                    if hasattr(self.devtools, 'execute_js_batch'):
-                        custom_metrics.update(self.devtools.execute_js_batch(batch_iter, max_in_flight=6))
-                    else:
-                        for name, script in batch_iter:
-                            custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
+                    if batch_names:
+                        batch_iter = ((name, prepare_custom_script(name)) for name in batch_names)
+                        if hasattr(self.devtools, 'execute_js_batch'):
+                            custom_metrics.update(self.devtools.execute_js_batch(batch_iter, max_in_flight=6))
+                        else:
+                            for name, script in batch_iter:
+                                custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
+                finally:
+                    cleanup_parts = []
+                    if state['bodies_uploaded']:
+                        cleanup_parts.append('delete globalThis.__wptBodiesJson;')
+                    if state['requests_uploaded']:
+                        cleanup_parts.append('delete globalThis.__wptRequestsJson;')
+                    if cleanup_parts and self.devtools is not None:
+                        try:
+                            self.devtools.execute_js(' '.join(cleanup_parts))
+                        except Exception:
+                            pass
             path = os.path.join(task['dir'], task['prefix'] + '_metrics.json.gz')
             with gzip.open(path, GZIP_TEXT, self.job.get('gzip_level', 7)) as outfile:
                 outfile.write(json.dumps(custom_metrics))

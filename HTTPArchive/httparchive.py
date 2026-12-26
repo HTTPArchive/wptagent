@@ -93,9 +93,9 @@ def get_page(file_name, har):
         ret['payload'] = '{}'
         if json_exceeds_max_content_size(ret, "pages", wptid):
             # try stripping out any REALLY large custom metrics or lighthouse results
-            if len('custom_metrics') > 1000000:
+            if ret.get('custom_metrics') and len(ret['custom_metrics']) > 1000000:
                 ret['custom_metrics'] = get_custom_metrics(page, wptid, 100000)
-            if len('lighthouse') > 1000000:
+            if ret.get('lighthouse') and len(ret['lighthouse']) > 1000000:
                 ret['lighthouse'] = '{}'
             if json_exceeds_max_content_size(ret, "pages", wptid):
                 ret['lighthouse'] = '{}'
@@ -144,15 +144,21 @@ def get_custom_metrics(page, wptid, max_size=None):
                 continue
 
         if max_size is not None:
-            value_json = to_json(value)
+            try:
+                value_json = to_json(value)
+            except ValueError:
+                continue
             if value_json and len(value_json) <= max_size:
                 custom_metrics[metric] = value
         else:
             custom_metrics[metric] = value
 
+    if not custom_metrics:
+        return '{}'
+
     try:
         custom_metrics_json = to_json(custom_metrics)
-    except UnicodeEncodeError:
+    except (UnicodeEncodeError, ValueError):
         logging.warning("Unable to JSON encode custom metrics for %s", wptid)
         return None
 
