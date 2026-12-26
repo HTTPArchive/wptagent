@@ -1786,7 +1786,7 @@ class DevTools(object):
                         metadata['platformVersion'] = '10'
                     elif ua.find('(Macintosh') >= 0:
                         metadata['platform'] = 'macOS'
-                    elif ua.find('(Linux') >= 0:
+                    elif ua.find('Linux') >= 0:
                         metadata['platform'] = 'Linux'
                     if self.options.android or self.is_ios:
                         metadata['mobile'] = True
