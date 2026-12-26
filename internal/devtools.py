@@ -10,6 +10,7 @@ import io
 import logging
 import multiprocessing
 import os
+import platform
 import re
 import socket
 import struct
@@ -1723,32 +1724,51 @@ class DevTools(object):
                         match = re.search(r'Chrome\/(\d+\.\d+\.\d+\.\d+)', ua)
                     if match:
                         browser_version = match.group(1)
-                    full_version = browser_version
-                    main_version = str(int(re.search(r'\d+', browser_version).group()))
+                    full_version = str(self.job['browser_full_version']) if (not self.is_ios and not self.is_webkit and self.job.get('browser_full_version')) else browser_version
+                    main_version = str(int(re.search(r'\d+', full_version).group()))
                 except Exception:
                     logging.exception('Error extracting browser version')
                 metadata = {
                     'brands': [
-                        {'brand': ' Not A;Brand', 'version': '99'},
+                        {'brand': 'Not(A:Brand', 'version': '99'},
                         {'brand': 'Chromium', 'version': main_version},
                         {'brand': 'Google Chrome', 'version': main_version}
                     ],
                     'fullVersionList': [
-                        {'brand': ' Not A;Brand', 'version': '99'},
+                        {'brand': 'Not(A:Brand', 'version': '99.0.0.0'},
                         {'brand': 'Chromium', 'version': full_version},
                         {'brand': 'Google Chrome', 'version': full_version}
                     ],
                     'platform': 'Unknown',
                     'platformVersion': '0',
-                    'architecture': 'x86',
-                    'model': 'Model',
-                    'mobile': bool('mobile' in self.job and self.job['mobile'])
+                    'architecture': 'arm' if platform.machine().lower() in ('aarch64', 'arm64') else 'x86',
+                    'bitness': '64',
+                    'model': '',
+                    'mobile': bool('mobile' in self.job and self.job['mobile']),
+                    'wow64': False
                     }
+                override = {'userAgent': self.job['user_agent_string'], 'userAgentMetadata': metadata}
                 try:
                     if ua.find('Android') >= 0:
                         metadata['platform'] = 'Android'
-                        metadata['platformVersion'] = '10'
-                        metadata['architecture'] = 'arm'
+                        metadata['mobile'] = True
+                        metadata['architecture'] = ''
+                        metadata['bitness'] = ''
+                        if self.job.get('ua_platform_version'):
+                            metadata['platformVersion'] = str(self.job['ua_platform_version'])
+                        elif '; K)' in ua:
+                            metadata['platformVersion'] = '14.0.0'
+                        else:
+                            ver_match = re.search(r'Android\s+([0-9.]+)', ua)
+                            metadata['platformVersion'] = ver_match.group(1) if ver_match else '14.0.0'
+                        if 'ua_model' in self.job and self.job['ua_model'] is not None:
+                            metadata['model'] = str(self.job['ua_model'])
+                        elif '; K)' in ua:
+                            metadata['model'] = ''
+                        else:
+                            model_match = re.search(r'Android\s+[0-9.]+;\s*([^;]+)\)\s+AppleWebKit', ua)
+                            metadata['model'] = model_match.group(1).strip() if model_match else ''
+                        override['platform'] = 'Linux armv81'
                     elif ua.find('iPhone') >= 0:
                         metadata['platform'] = 'iOS'
                         metadata['platformVersion'] = '15'
@@ -1772,7 +1792,7 @@ class DevTools(object):
                         metadata['mobile'] = True
                 except Exception:
                     logging.exception('Error generating UA metadata')
-                self.send_command('Network.setUserAgentOverride', {'userAgent': self.job['user_agent_string'], 'userAgentMetadata': metadata}, target_id=target_id, wait=True)
+                self.send_command('Network.setUserAgentOverride', override, target_id=target_id, wait=True)
             if len(self.task['block']):
                 for block in self.task['block']:
                     self.send_command('Network.addBlockedURL', {'url': block}, target_id=target_id)

@@ -164,6 +164,13 @@ class DevtoolsBrowser(object):
                                            {"enabled": True,
                                             "configuration": "mobile"},
                                            wait=True)
+                self.devtools.send_command("Emulation.setEmitTouchEventsForMouse",
+                                           {"enabled": True,
+                                            "configuration": "mobile"},
+                                           wait=True)
+                self.devtools.send_command("Emulation.setFocusEmulationEnabled",
+                                           {"enabled": True},
+                                           wait=True)
                 self.devtools.send_command("Emulation.setScrollbarsHidden",
                                            {"hidden": True},
                                            wait=True)
@@ -200,6 +207,7 @@ class DevtoolsBrowser(object):
                     match = re.search(r'Chrome\/(\d+\.\d+\.\d+\.\d+)', ua_string)
                 if match:
                     self.browser_version = match.group(1)
+                    self.job['browser_full_version'] = self.browser_version
             if 'uastring' in self.job:
                 if 'mobile' in self.job and self.job['mobile']:
                     # Replace the requested Chrome version with the actual Chrome version so Mobile emulation is always up to date
@@ -210,9 +218,8 @@ class DevtoolsBrowser(object):
                             original_version = match.group(1)
                     ua_string = self.job['uastring']
                     if original_version is not None:
-                        match = re.search(r'(Chrome\/\d+\.\d+\.\d+\.\d+)', ua_string)
-                        if match:
-                            ua_string = ua_string.replace(match.group(1), original_version)
+                        target_ver = re.sub(r'(\d+)\..*', r'\1.0.0.0', original_version) if '; K)' in ua_string else original_version
+                        ua_string = re.sub(r'Chrome/\d+\.\d+\.\d+\.\d+', target_ver, ua_string, count=1)
                 else:
                     ua_string = self.job['uastring']
             elif getattr(self.options, 'headless', False) and ua_string is not None:
@@ -1021,6 +1028,16 @@ class DevtoolsBrowser(object):
             elif 'mobile' not in self.job or not self.job['mobile']:
                 command.extend([form_factor_command, 'desktop'])
                 command.extend(['--screenEmulation.disabled'])
+            else:
+                command.extend([form_factor_command, 'mobile'])
+                command.extend(['--screenEmulation.mobile'])
+                if 'width' in self.job and 'height' in self.job:
+                    width = int(re.search(r'\d+', str(self.job['width'])).group())
+                    height = int(re.search(r'\d+', str(self.job['height'])).group())
+                    command.extend(['--screenEmulation.width', str(width),
+                                    '--screenEmulation.height', str(height)])
+                if 'dpr' in self.job:
+                    command.extend(['--screenEmulation.deviceScaleFactor', str(float(self.job['dpr']))])
             if 'user_agent_string' in self.job:
                 sanitized_user_agent = re.sub(r'[^a-zA-Z0-9_\-.;:/()\[\] ]+', '', self.job['user_agent_string'])
                 command.extend(['--emulatedUserAgent', "'" + sanitized_user_agent + "'"])
