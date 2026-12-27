@@ -514,14 +514,17 @@ class WebPageTest(object):
     def process_job_json(self, test_json):
         """Process the JSON of a test into a job file"""
         self.last_test_result = None
+        self.raw_job = dict(test_json) if isinstance(test_json, dict) else None
         job = test_json
-        if job is not None and getattr(self.options, 'nothrottle', False):
+        if isinstance(job, dict) and job.get('httparchive_profile'):
+            from HTTPArchive.profiles import apply_profile
+            job = apply_profile(job)
+        if isinstance(job, dict) and getattr(self.options, 'nothrottle', False):
             for key in ('bwIn', 'bwOut', 'latency', 'plr', 'shaperLimit',
                         'throttle_cpu', 'dtShaper', 'lighthouseThrottle'):
                 job.pop(key, None)
         if self.cpu_scale_multiplier is None and job is not None and 'throttle_cpu' in job:
             self.benchmark_cpu()
-        self.raw_job = dict(job) if job is not None else None
         if job is not None:
             try:
                 logging.debug("Job: %s", json.dumps(job))

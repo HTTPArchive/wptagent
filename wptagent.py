@@ -51,54 +51,11 @@ HTTPARCHIVE_PROFILES = {
         'layout': 'Desktop',
         'id_prefix': 'Dx',
         'crawl_prefix': 'chrome',
-        'job': {
-            'priority': 0,
-            'fvonly': 1,
-            'run_time_limit': 300,
-            'timeline': 1,
-            'Capture Video': 1,
-            'runs': 1,
-            'browser': 'Chrome',
-            'lighthouse': 1,
-            'lighthouseTrace': 1,
-            'v8rcs': 1,
-            'bodies': 1,
-            'axe': 0,
-            'browser_width': 1920,
-            'browser_height': 1080,
-            'locationText': 'Google Cloud - US',
-        },
     },
     'mobile': {
         'layout': 'Mobile',
         'id_prefix': 'Mx',
         'crawl_prefix': 'android',
-        'job': {
-            'priority': 0,
-            'fvonly': 1,
-            'run_time_limit': 300,
-            'timeline': 1,
-            'Capture Video': 1,
-            'runs': 1,
-            'bwIn': 9000,
-            'bwOut': 9000,
-            'latency': 170,
-            'browser': 'Chrome',
-            'mobile': 1,
-            'lighthouse': 1,
-            'lighthouseTrace': 1,
-            'v8rcs': 1,
-            'bodies': 1,
-            'axe': 0,
-            'throttle_cpu': 8,
-            'dpr': 1.75,
-            'width': 412,
-            'height': 823,
-            'uastring': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.0.0 Mobile Safari/537.36',
-            'ua_platform_version': '14.0.0',
-            'ua_model': '',
-            'locationText': 'Google Cloud - US',
-        },
     },
 }
 
@@ -126,6 +83,7 @@ def build_httparchive_job(profile_name, url=None):
     job = {
         'Test ID': test_id,
         'url': url,
+        'httparchive_profile': profile_name,
         'metadata': {
             'rank': 1000,
             'page_id': 1,
@@ -143,7 +101,6 @@ def build_httparchive_job(profile_name, url=None):
         },
         'pubsub_completed_metrics': ['crawl_links'],
     }
-    job.update(profile['job'])
     return job
 
 
@@ -327,9 +284,13 @@ class WPTAgent(object):
                                     test_json['browser'] = self.options.browser
                                 if getattr(self.options, 'nolighthouse', False):
                                     test_json['lighthouse'] = 0
-                                if 'runs' not in test_json:
+                                profile_defaults = test_json
+                                if isinstance(test_json, dict) and test_json.get('httparchive_profile'):
+                                    from HTTPArchive.profiles import apply_profile
+                                    profile_defaults = apply_profile(test_json)
+                                if 'runs' not in profile_defaults:
                                     test_json['runs'] = self.options.testruns
-                                if 'fvonly' not in test_json:
+                                if 'fvonly' not in profile_defaults:
                                     test_json['fvonly'] = not self.options.testrv
                                 if getattr(self.options, 'local_cli', False):
                                     for key in LOCAL_CLI_STRIP_KEYS:
@@ -418,6 +379,12 @@ class WPTAgent(object):
             pass
         except Exception:
             logging.exception("Error getting beanstalk job")
+            if self.beanstalk_job is not None and self.beanstalk is not None:
+                try:
+                    self.beanstalk.release(self.beanstalk_job)
+                except Exception:
+                    logging.exception("Error releasing beanstalk job")
+                self.beanstalk_job = None
 
     def pubsub_callback(self, message):
         """Pubsub callback for jobs"""
@@ -1602,8 +1569,12 @@ def main():
                 try:
                     with open(options.testspec, 'rt') as f_in:
                         spec = json.load(f_in)
-                    if isinstance(spec, dict) and spec.get('browser'):
-                        options.browser = spec['browser']
+                    if isinstance(spec, dict):
+                        if spec.get('httparchive_profile'):
+                            from HTTPArchive.profiles import apply_profile
+                            spec = apply_profile(spec)
+                        if spec.get('browser'):
+                            options.browser = spec['browser']
                 except Exception:
                     pass
             if not options.browser:

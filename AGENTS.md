@@ -5,7 +5,7 @@ Guidance for working in `HTTPArchive/wptagent`, HTTP Archive's fork of the WebPa
 ## Overview & Branches
 
 - Production Ubuntu agents are provisioned by `HTTPArchive/wptagent-install` (`ubuntu2604.sh`), track the `haprod` branch (currently aligned with `main`), and run `python3 wptagent.py -vvvv --beanstalk ... --exit 60 --alive /tmp/wptagent`.
-- Jobs are submitted to Beanstalk by `HTTPArchive/crawl` (`crawl.py`, `Desktop.json`, `Mobile.json`). Keep `HTTPARCHIVE_PROFILES` in `wptagent.py` aligned with those templates when crawl job options change.
+- Jobs are submitted to Beanstalk by `HTTPArchive/crawl` (`crawl.py`, `Desktop.json`, `Mobile.json`). Canonical crawl job profiles live in `HTTPArchive/profiles/{Desktop,Mobile}.json` and are applied automatically when a job sets `"httparchive_profile": "desktop"|"mobile"` (incoming job keys override profile defaults).
 - `.github/workflows/wptagent_test.yml` still triggers on upstream `master` and `patch-2`, so do not assume CI runs on `haprod`/`main` pushes.
 
 ## Key Paths
@@ -20,6 +20,7 @@ Guidance for working in `HTTPArchive/wptagent`, HTTP Archive's fork of the WebPa
 - `internal/support/Wappalyzer/` — Agent harness `script.js` plus synced `wappalyzer.js`, `categories.json`, and `technologies/*.json`. `.github/workflows/update.yml` runs `./update_wappalyzer.sh` monthly to overwrite `wappalyzer.js`, `*.json`, and `technologies/*.json` from `HTTPArchive/wappalyzer`; only `script.js` is owned here.
 - `internal/support/FEATURES/` — Chrome feature names (updated monthly via `internal/support/FEATURES/update.py`).
 - `HTTPArchive/` — HAR-to-BigQuery row transforms (`httparchive.py`, `transformation.py`, `utils.py`, `constants.py`).
+- `HTTPArchive/profiles/` — Canonical crawl job profiles (`Desktop.json`, `Mobile.json`) and loader (`load_profile`, `apply_profile`).
 - `schema/` — BigQuery JSON schemas and `.proto` / `*_pb2.py` definitions (rebuild with `cd schema && ./build.sh` after editing `.proto` files).
 - `ws4py/` — Vendored WebSocket client (exclude from linting/formatting).
 - `custom/` (gitignored, absent by default) — Optional `custom/metrics/*.js` and `custom/inject/*.js` copied from `HTTPArchive/custom-metrics` (`dist/` and `inject-dist/`) in production.
@@ -54,7 +55,7 @@ Passing `--testurl` or `--testspec` without `--server`, `--pubsub`, or `--beanst
 
 - `--headless` — Launch Chrome with `--headless=new` and no display capture (replaces `HeadlessChrome/` with `Chrome/` in the default UA when `uastring` is unset; uses DevTools trace screenshots when `--noscreenrecording` is set).
 - `--screenrecording` / `--noscreenrecording` — Use Chrome DevTools `Page.startScreenRecording` (Chrome 153+, AV1 MP4, viewport target) instead of `ffmpeg` display capture or DevTools trace screenshots for desktop Chrome video. Enabled by default in local CLI mode (pass `--noscreenrecording` to opt out). Still uses `ffmpeg` (with AV1 decoding) in `visualmetrics.py` to extract frames; set `"keepvideo": 1` in `--testspec` to retain `{prefix}_video.mp4`.
-- `--httparchive [desktop|mobile]` — Emulate an HTTP Archive crawl job (`desktop` default; `mobile` emulates `360x512`, DPR `3`, and the Android Moto G4 UA with the installed Chrome version). Writes `{prefix}_httparchive_{pages,requests,parsed_css}.json` (and enables `--har` when `--testoutdir` is set without `--noarchive`) locally without uploading to GCS or BigQuery.
+- `--httparchive [desktop|mobile]` — Emulate an HTTP Archive crawl job using `HTTPArchive/profiles/{Desktop,Mobile}.json` (`desktop` default). Writes `{prefix}_httparchive_{pages,requests,parsed_css}.json` (and enables `--har` when `--testoutdir` is set without `--noarchive`) locally without uploading to GCS or BigQuery.
 - `--nothrottle` — Strip `bwIn`, `bwOut`, `latency`, `plr`, `shaperLimit`, `throttle_cpu`, `dtShaper`, and `lighthouseThrottle`, and bypass traffic shaping (including Lighthouse's profile).
 - `--nolighthouse` — Set `lighthouse: 0` (otherwise skipped with a warning if `lighthouse` is not in `PATH` during local CLI mode).
 - `--noarchive` — Enable `discard_test_archive=True` even when `--testoutdir` is passed (matching production behavior: `gzip_level=1`, skip Lighthouse HTML/trace/log, trace timeline, post-processed devtools rewrite, and HAR file write). When combined with `--testoutdir`, saves only `job.json` and any `{prefix}_httparchive_*.json` files. Enabled automatically in local CLI mode when `--testoutdir` is omitted.
