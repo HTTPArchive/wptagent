@@ -572,7 +572,7 @@ class WebPageTest(object):
                 job['dtShaper'] = bool('dtShaper' in job and job['dtShaper'])
                 job['disable_video'] = bool(not job['video'] and 'disable_video' in job and job['disable_video'])
                 job['atomic'] = bool('atomic' in job and job['atomic'])
-                job['discard_test_archive'] = bool(
+                job['discard_test_archive'] = bool(getattr(self.options, 'httparchive', None)) or bool(
                     not getattr(self.options, 'testoutdir', None) and
                     'run' not in job and
                     'Test ID' in job and
@@ -1792,6 +1792,12 @@ class WebPageTest(object):
                                 except Exception:
                                     pass
                     self.needs_zip = []
+            elif os.path.isdir(task['dir']) and getattr(self.options, 'testoutdir', None):
+                self.save_local_results([
+                    {'path': os.path.join(task['dir'], f), 'name': f}
+                    for f in os.listdir(task['dir'])
+                    if (f == 'job.json' or '_httparchive_' in f) and os.path.isfile(os.path.join(task['dir'], f))
+                ])
             # Post the workdone event for the task (with the zip attached)
             if 'run' in self.job and ('work_server' in self.job or self.url):
                 if task['done']:
