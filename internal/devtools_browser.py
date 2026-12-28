@@ -34,6 +34,8 @@ from .optimization_checks import OptimizationChecks
 class DevtoolsBrowser(object):
     """Devtools Browser base"""
     CONNECT_TIME_LIMIT = 120
+    MAX_CUSTOM_SCRIPT_BYTES = 100000000
+    MAX_CONCURRENT_SCRIPT_BYTES = 1000000
     _wappalyzer_cache = {}
 
     def __init__(self, options, job, use_devtools_video=True, is_webkit=False, is_ios=False):
@@ -676,19 +678,58 @@ class DevtoolsBrowser(object):
         self.start_optimization_checks(task)
         if 'customMetrics' in self.job:
             custom_metrics = {}
+            max_script_bytes = self.MAX_CUSTOM_SCRIPT_BYTES
+            max_concurrent_bytes = self.MAX_CONCURRENT_SCRIPT_BYTES
             state = {
                 'requests': None,
-                'requests_uploaded': False,
+                'requests_status': None,
                 'dns_info': None,
                 'bodies': None,
-                'bodies_uploaded': False,
+                'bodies_status': None,
                 'cookies': None,
                 'accessibility_tree': None
             }
 
+            def load_shared_json(key, include_bodies):
+                if state[key] is None:
+                    state[key] = self.get_sorted_requests_json(include_bodies)
+                return state[key]
+
+            def ensure_shared_json(key, global_name, include_bodies):
+                status_key = key + '_status'
+                if state[status_key] is None:
+                    if self.devtools.must_exit or self.devtools.main_thread_blocked:
+                        state[status_key] = False
+                        return False
+                    raw_json = load_shared_json(key, include_bodies)
+                    if raw_json and len(raw_json) > max_script_bytes:
+                        logging.debug('Skipping $WPT_%s upload. Length is %d', key.upper(), len(raw_json))
+                        state[status_key] = False
+                        return False
+                    try:
+                        upload_script = 'globalThis.{0} = {1}; true;'.format(global_name, json.dumps(raw_json))
+                        if len(upload_script) > max_script_bytes:
+                            logging.debug('Skipping $WPT_%s upload. Encoded script length is %d',
+                                          key.upper(), len(upload_script))
+                            state[status_key] = False
+                            return False
+                        uploaded = self.devtools.execute_js(upload_script)
+                        if uploaded is True:
+                            state[status_key] = True
+                        else:
+                            logging.warning('Failed to upload $WPT_%s to browser global', key.upper())
+                            state[status_key] = False
+                    except Exception:
+                        logging.exception('Error uploading $WPT_%s to browser global', key.upper())
+                        state[status_key] = False
+                return state[status_key] is True
+
             def prepare_custom_script(name):
+                if self.devtools.must_exit or self.devtools.main_thread_blocked:
+                    return None
                 logging.debug('Requesting custom metric %s', name)
                 custom_script = unicode(self.job['customMetrics'][name])
+                preamble = []
                 if custom_script.find('$WPT_TEST_URL') >= 0:
                     wpt_url = 'window.location.href'
                     if 'page_data' in self.task and 'URL' in self.task['page_data']:
@@ -700,51 +741,24 @@ class DevtoolsBrowser(object):
                     except Exception:
                         logging.exception('Error substituting URL data into custom script')
                 if custom_script.find('$WPT_REQUESTS') >= 0:
-                    if state['requests'] is None:
-                        state['requests'] = self.get_sorted_requests_json(False)
-                    if state['requests'] and len(state['requests']) > 100000000:
-                        logging.debug('Skipping %s. $WPT_REQUESTS length is %d', name, len(state['requests']))
+                    if not ensure_shared_json('requests', '__wptRequestsJson', False):
+                        logging.debug('Skipping %s. $WPT_REQUESTS unavailable', name)
                         return None
-                    try:
-                        if self.devtools is not None:
-                            if not state['requests_uploaded']:
-                                self.devtools.execute_js(
-                                    'globalThis.__wptRequestsJson = ' + json.dumps(state['requests']) + '; true;'
-                                )
-                                state['requests_uploaded'] = True
-                            custom_script = custom_script.replace('$WPT_REQUESTS', '(JSON.parse(globalThis.__wptRequestsJson))')
-                        else:
-                            custom_script = custom_script.replace('$WPT_REQUESTS', state['requests'])
-                    except Exception:
-                        logging.exception('Error substituting request data into custom script')
+                    preamble.append('var __wptAgentRequests=JSON.parse(globalThis.__wptRequestsJson);')
+                    custom_script = custom_script.replace('$WPT_REQUESTS', '__wptAgentRequests')
                 if custom_script.find('$WPT_DNS') >= 0:
                     if state['dns_info'] is None:
-                        if self.devtools is not None:
-                            state['dns_info'] = json.dumps(self.devtools.get_dns_info())
-                        else:
-                            state['dns_info'] = "{}"
+                        state['dns_info'] = json.dumps(self.devtools.get_dns_info())
                     try:
                         custom_script = custom_script.replace('$WPT_DNS', state['dns_info'])
                     except Exception:
                         logging.exception('Error substituting request data into custom script')
                 if custom_script.find('$WPT_BODIES') >= 0:
-                    if state['bodies'] is None:
-                        state['bodies'] = self.get_sorted_requests_json(True)
-                    if state['bodies'] and len(state['bodies']) > 100000000:
-                        logging.debug('Skipping %s. $WPT_BODIES length is %d', name, len(state['bodies']))
+                    if not ensure_shared_json('bodies', '__wptBodiesJson', True):
+                        logging.debug('Skipping %s. $WPT_BODIES unavailable', name)
                         return None
-                    try:
-                        if self.devtools is not None:
-                            if not state['bodies_uploaded']:
-                                self.devtools.execute_js(
-                                    'globalThis.__wptBodiesJson = ' + json.dumps(state['bodies']) + '; true;'
-                                )
-                                state['bodies_uploaded'] = True
-                            custom_script = custom_script.replace('$WPT_BODIES', '(JSON.parse(globalThis.__wptBodiesJson))')
-                        else:
-                            custom_script = custom_script.replace('$WPT_BODIES', state['bodies'])
-                    except Exception:
-                        logging.exception('Error substituting request data with bodies into custom script')
+                    preamble.append('var __wptAgentBodies=JSON.parse(globalThis.__wptBodiesJson);')
+                    custom_script = custom_script.replace('$WPT_BODIES', '__wptAgentBodies')
                 if custom_script.find('$WPT_COOKIES') >= 0:
                     if state['cookies'] is None:
                         state['cookies'] = '[]'
@@ -776,8 +790,8 @@ class DevtoolsBrowser(object):
                         custom_script = custom_script.replace('$WPT_ACCESSIBILITY_TREE', state['accessibility_tree'])
                     except Exception:
                         logging.exception('Error substituting request data with bodies into custom script')
-                script = '(function(){try{return (function(){' + custom_script + '\n})();}catch(e){}})()'
-                if len(script) > 100000000:
+                script = '(function(){try{' + ''.join(preamble) + 'return (function(){' + custom_script + '\n})();}catch(e){}})()'
+                if len(script) > max_script_bytes:
                     logging.debug('Skipping %s. Script length is %d', name, len(script))
                     return None
                 return script
@@ -801,19 +815,62 @@ class DevtoolsBrowser(object):
                         custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
 
                     if batch_names:
-                        batch_iter = ((name, prepare_custom_script(name)) for name in batch_names)
-                        if hasattr(self.devtools, 'execute_js_batch'):
-                            custom_metrics.update(self.devtools.execute_js_batch(batch_iter, max_in_flight=6))
+                        if self.devtools.must_exit or self.devtools.main_thread_blocked:
+                            for name in batch_names:
+                                custom_metrics[name] = None
                         else:
-                            for name, script in batch_iter:
+                            requests_names = set(
+                                n for n in batch_names
+                                if unicode(self.job['customMetrics'][n]).find('$WPT_REQUESTS') >= 0
+                            )
+                            bodies_names = set(
+                                n for n in batch_names
+                                if unicode(self.job['customMetrics'][n]).find('$WPT_BODIES') >= 0
+                            )
+                            requests_heavy = False
+                            if requests_names:
+                                req_json = load_shared_json('requests', False)
+                                requests_heavy = bool(req_json and len(req_json) > max_concurrent_bytes)
+                            bodies_heavy = False
+                            if bodies_names:
+                                bodies_json = load_shared_json('bodies', True)
+                                bodies_heavy = bool(bodies_json and len(bodies_json) > max_concurrent_bytes)
+
+                            heavy_names = [
+                                n for n in batch_names
+                                if (requests_heavy and n in requests_names) or (bodies_heavy and n in bodies_names)
+                            ]
+                            heavy_set = set(heavy_names)
+                            parallel_names = [n for n in batch_names if n not in heavy_set]
+
+                            # Pre-upload shared payloads needed by pipelined metrics before commands are in flight
+                            if any(n in requests_names for n in parallel_names):
+                                ensure_shared_json('requests', '__wptRequestsJson', False)
+                            if any(n in bodies_names for n in parallel_names):
+                                ensure_shared_json('bodies', '__wptBodiesJson', True)
+
+                            if parallel_names:
+                                batch_iter = ((name, prepare_custom_script(name)) for name in parallel_names)
+                                if hasattr(self.devtools, 'execute_js_batch'):
+                                    custom_metrics.update(self.devtools.execute_js_batch(batch_iter, max_in_flight=6))
+                                else:
+                                    for name, script in batch_iter:
+                                        custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
+
+                            # Keep >1MB $WPT_BODIES/$WPT_REQUESTS metrics serial to avoid concurrent V8 parse copies and timeout cascades
+                            for name in heavy_names:
+                                if self.devtools.must_exit or self.devtools.main_thread_blocked:
+                                    custom_metrics[name] = None
+                                    continue
+                                script = prepare_custom_script(name)
                                 custom_metrics[name] = None if script is None else self.devtools.execute_js(script)
                 finally:
                     cleanup_parts = []
-                    if state['bodies_uploaded']:
+                    if state['bodies_status'] is True:
                         cleanup_parts.append('delete globalThis.__wptBodiesJson;')
-                    if state['requests_uploaded']:
+                    if state['requests_status'] is True:
                         cleanup_parts.append('delete globalThis.__wptRequestsJson;')
-                    if cleanup_parts and self.devtools is not None:
+                    if cleanup_parts:
                         try:
                             self.devtools.execute_js(' '.join(cleanup_parts))
                         except Exception:
