@@ -381,7 +381,7 @@ class WPTAgent(object):
             logging.exception("Error getting beanstalk job")
             if self.beanstalk_job is not None and self.beanstalk is not None:
                 try:
-                    self.beanstalk.release(self.beanstalk_job)
+                    self.beanstalk.release(self.beanstalk_job, delay=60)
                 except Exception:
                     logging.exception("Error releasing beanstalk job")
                 self.beanstalk_job = None

@@ -1,6 +1,7 @@
 """Tests for HTTP Archive crawl profile loading and merging."""
 
 import json
+import logging
 import sys
 import types
 import zlib
@@ -22,6 +23,8 @@ def _make_wpt(nothrottle=False):
         testoutdir=None,
         noarchive=False,
         location=None,
+        testurl=None,
+        testspec=None,
     )
     wpt.last_test_result = None
     wpt.raw_job = None
@@ -34,6 +37,9 @@ def _make_wpt(nothrottle=False):
     wpt.work_servers = []
     wpt.wpthost = ''
     wpt.cache = None
+    wpt.scheduler_node = None
+    wpt.health_check_server = None
+    wpt.custom_metrics = {}
     return wpt
 
 
@@ -101,15 +107,17 @@ def test_build_httparchive_job_is_slim_and_avoids_cross_profile_leakage():
     assert 'browser_height' not in expanded
 
 
-def test_process_job_json_preserves_raw_job_and_applies_nothrottle():
+def test_process_job_json_preserves_raw_job_and_applies_nothrottle(caplog):
     slim_job = {
         'Test ID': '261228_Mx0_1',
         'url': 'https://example.com/',
         'httparchive_profile': 'mobile',
     }
     wpt = _make_wpt(nothrottle=True)
-    processed = wpt.process_job_json(slim_job)
+    with caplog.at_level(logging.ERROR):
+        processed = wpt.process_job_json(slim_job)
 
+    assert not caplog.records
     assert wpt.raw_job == slim_job
     assert 'width' not in wpt.raw_job
     assert 'bwIn' not in wpt.raw_job
@@ -146,7 +154,7 @@ def test_get_beanstalk_job_releases_on_unknown_profile(monkeypatch):
 
     agent.get_beanstalk_job()
 
-    fake_beanstalk.release.assert_called_once_with(fake_job)
+    fake_beanstalk.release.assert_called_once_with(fake_job, delay=60)
     fake_beanstalk.delete.assert_not_called()
     assert agent.beanstalk_job is None
     assert agent.job is None
