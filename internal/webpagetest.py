@@ -572,14 +572,19 @@ class WebPageTest(object):
                 job['dtShaper'] = bool('dtShaper' in job and job['dtShaper'])
                 job['disable_video'] = bool(not job['video'] and 'disable_video' in job and job['disable_video'])
                 job['atomic'] = bool('atomic' in job and job['atomic'])
+                local_cli = bool(getattr(self.options, 'local_cli', False))
+                testoutdir = getattr(self.options, 'testoutdir', None)
+                noarchive = bool(getattr(self.options, 'noarchive', False))
                 job['discard_test_archive'] = bool(
-                    not getattr(self.options, 'testoutdir', None) and
-                    'run' not in job and
-                    'Test ID' in job and
-                    'gcs_test_archive' in job and
-                    isinstance(job['gcs_test_archive'], dict) and
-                    'bucket' in job['gcs_test_archive'] and
-                    'path' in job['gcs_test_archive']
+                    (local_cli and (noarchive or not testoutdir)) or (
+                        not testoutdir and
+                        'run' not in job and
+                        'Test ID' in job and
+                        'gcs_test_archive' in job and
+                        isinstance(job['gcs_test_archive'], dict) and
+                        'bucket' in job['gcs_test_archive'] and
+                        'path' in job['gcs_test_archive']
+                    )
                 )
                 job['gzip_level'] = 1 if job['discard_test_archive'] else 7
                 job['interface'] = None
@@ -1616,6 +1621,10 @@ class WebPageTest(object):
                     except Exception:
                         logging.exception('Error sending job to completed queue')
 
+        if self.job is not None and self.job.get('discard_test_archive') and getattr(self.options, 'testoutdir', None):
+            job_path = os.path.join(self.workdir, 'job.json')
+            if os.path.isfile(job_path):
+                self.save_local_results([{'path': job_path, 'name': 'job.json'}])
         if self.job is not None and self.last_test_result is not None:
             self.last_test_result['success'] = bool(self.job.get('success'))
             if self.job.get('error') is not None:
@@ -1792,6 +1801,12 @@ class WebPageTest(object):
                                 except Exception:
                                     pass
                     self.needs_zip = []
+            elif discard_archive and os.path.isdir(task['dir']) and getattr(self.options, 'testoutdir', None):
+                self.save_local_results([
+                    {'path': os.path.join(task['dir'], f), 'name': f}
+                    for f in os.listdir(task['dir'])
+                    if '_httparchive_' in f and os.path.isfile(os.path.join(task['dir'], f))
+                ])
             # Post the workdone event for the task (with the zip attached)
             if 'run' in self.job and ('work_server' in self.job or self.url):
                 if task['done']:

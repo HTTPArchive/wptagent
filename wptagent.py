@@ -1570,6 +1570,11 @@ def main():
                              "without uploading to GCS or BigQuery.")
     parser.add_argument('--nolighthouse', action='store_true', default=False,
                         help="Skip Lighthouse even if enabled by the test spec or --httparchive.")
+    parser.add_argument('--noarchive', action='store_true', default=False,
+                        help="Discard raw test archive artifacts (matching production behavior: gzip level 1, "
+                             "skip Lighthouse HTML/trace/log, trace timeline, and HAR file write). "
+                             "Enabled automatically for local CLI runs without --testoutdir; when combined "
+                             "with --testoutdir, saves only job.json and *_httparchive_*.json.")
     parser.add_argument('--alertsize', action='store_true', default=False, help="Alerts on large result file size(logging/alerts.log)")
     options, _ = parser.parse_known_args()
 
@@ -1590,7 +1595,7 @@ def main():
         if options.shaper == 'none':
             options.nothrottle = True
         options.noidle = True
-        if options.httparchive:
+        if options.httparchive and options.testoutdir and not options.noarchive:
             options.har = True
         if not options.browser:
             if options.testspec and os.path.isfile(options.testspec):

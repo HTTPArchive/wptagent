@@ -138,13 +138,14 @@ The test result is written as JSON to `stdout`. If a server, location, and key a
   - `id`: Test ID (if tests are uploaded to a server/location)
   - `url`: URL to test result (if tests are uploaded to a server/location)
   - `json`: JSON-formatted raw test result
-- `--testoutdir` (optional): Output directory for the raw test artifacts (and HTTP Archive table JSON files when `--httparchive` is set)
+- `--testoutdir` (optional): Output directory for the raw test artifacts (and HTTP Archive table JSON files when `--httparchive` is set; only `job.json` and `*_httparchive_*.json` when combined with `--noarchive`)
 - `--testruns`: Number of runs to test. Defaults to 1.
 - `--testrv`: Include repeat view (defaults to only testing first view)
 - `--headless`: Run desktop Chrome with `--headless=new` and no display capture (uses `Page.startScreenRecording` by default in local CLI mode, or DevTools trace screenshots with `--noscreenrecording`)
 - `--nothrottle`: Disable all network and CPU throttling (local CLI runs otherwise default to `--shaper chrome` with `SocketLayerNetworkThrottling` on Chrome 160+)
-- `--httparchive [desktop|mobile]`: Emulate an HTTP Archive crawl job locally (defaults to `desktop`), saving HAR and `{prefix}_httparchive_{pages,requests,parsed_css}.json` locally without uploading to GCS, BigQuery, or job queues
+- `--httparchive [desktop|mobile]`: Emulate an HTTP Archive crawl job locally (defaults to `desktop`), saving `{prefix}_httparchive_{pages,requests,parsed_css}.json` (plus HAR when `--testoutdir` is set without `--noarchive`) locally without uploading to GCS, BigQuery, or job queues
 - `--nolighthouse`: Skip Lighthouse even when enabled by `--httparchive` or `--testspec` (also skipped automatically in local CLI mode if `lighthouse` is not in `PATH`)
+- `--noarchive`: Discard raw test archive artifacts (matching production behavior: gzip level 1, skip Lighthouse HTML/trace/log, trace timeline, and HAR file write). Enabled automatically for local CLI runs without `--testoutdir`; when combined with `--testoutdir`, keeps only `job.json` and `*_httparchive_*.json`
 
 ## Supported features
 
