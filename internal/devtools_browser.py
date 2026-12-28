@@ -198,7 +198,17 @@ class DevtoolsBrowser(object):
 
             # UA String
             ua_string = self.devtools.execute_js("navigator.userAgent")
-            if ua_string is not None:
+            full_version = None
+            if not self.is_ios and not self.is_webkit:
+                ver_resp = self.devtools.send_command("Browser.getVersion", {}, wait=True)
+                if ver_resp and 'result' in ver_resp and 'product' in ver_resp['result']:
+                    match = re.search(r'\/(\d+\.\d+\.\d+\.\d+)', ver_resp['result']['product'])
+                    if match:
+                        full_version = match.group(1)
+            if full_version is not None:
+                self.browser_version = full_version
+                self.job['browser_full_version'] = full_version
+            elif ua_string is not None:
                 if self.is_ios:
                     match = re.search(r'Version\/(\d+\.\d+\.\d+)', ua_string)
                 elif self.is_webkit:
@@ -212,7 +222,9 @@ class DevtoolsBrowser(object):
                 if 'mobile' in self.job and self.job['mobile']:
                     # Replace the requested Chrome version with the actual Chrome version so Mobile emulation is always up to date
                     original_version = None
-                    if ua_string is not None:
+                    if self.job.get('browser_full_version'):
+                        original_version = 'Chrome/' + str(self.job['browser_full_version'])
+                    elif ua_string is not None:
                         match = re.search(r'(Chrome\/\d+\.\d+\.\d+\.\d+)', ua_string)
                         if match:
                             original_version = match.group(1)
@@ -1030,14 +1042,18 @@ class DevtoolsBrowser(object):
                 command.extend(['--screenEmulation.disabled'])
             else:
                 command.extend([form_factor_command, 'mobile'])
-                command.extend(['--screenEmulation.mobile'])
-                if 'width' in self.job and 'height' in self.job:
-                    width = int(re.search(r'\d+', str(self.job['width'])).group())
-                    height = int(re.search(r'\d+', str(self.job['height'])).group())
-                    command.extend(['--screenEmulation.width', str(width),
-                                    '--screenEmulation.height', str(height)])
-                if 'dpr' in self.job:
-                    command.extend(['--screenEmulation.deviceScaleFactor', str(float(self.job['dpr']))])
+                command.extend(['--screenEmulation.mobile=true', '--screenEmulation.disabled=false'])
+                if self.job.get('width') and self.job.get('height') and self.job.get('dpr'):
+                    try:
+                        width_match = re.search(r'\d+', str(self.job['width']))
+                        height_match = re.search(r'\d+', str(self.job['height']))
+                        dpr = float(self.job['dpr'])
+                        if width_match and height_match and dpr > 0:
+                            command.extend(['--screenEmulation.width', str(int(width_match.group())),
+                                            '--screenEmulation.height', str(int(height_match.group())),
+                                            '--screenEmulation.deviceScaleFactor', str(dpr)])
+                    except (TypeError, ValueError):
+                        logging.exception('Error parsing mobile screenEmulation parameters')
             if 'user_agent_string' in self.job:
                 sanitized_user_agent = re.sub(r'[^a-zA-Z0-9_\-.;:/()\[\] ]+', '', self.job['user_agent_string'])
                 command.extend(['--emulatedUserAgent', "'" + sanitized_user_agent + "'"])
