@@ -108,7 +108,7 @@ class ProcessTest(object):
             self.save_data()
 
         logging.debug("Preparing to generate HAR")
-        if self.options.har or 'gcs_har_upload' in self.job:
+        if self.options.har or 'gcs_har_upload' in self.job or getattr(self.options, 'httparchive', None):
             self.generate_har()
 
         if getattr(self.options, 'testout', None) == 'json':
@@ -1022,10 +1022,10 @@ class ProcessTest(object):
                 for request in self.data['requests']:
                     har['log']['entries'].append(self.process_har_request(pd, request))
 
-            # Write out the HAR file only when requested locally (--har)
+            # Write out the HAR file only when requested locally (--har) and keeping test archives
             har_file = os.path.join(self.task['dir'], self.prefix + '_har.json.gz')
             har_filename = os.path.basename(har_file)
-            if self.options.har:
+            if self.options.har and not self.job.get('discard_test_archive'):
                 with gzip.open(har_file, GZIP_TEXT, 7) as f:
                     json.dump(har, f)
 
@@ -1293,13 +1293,14 @@ class ProcessTest(object):
                 'requests': requests if requests is not None else [],
                 'parsed_css': parsed_css if parsed_css is not None else [],
             }
-            for table, rows in tables.items():
-                out_path = os.path.join(self.task['dir'], '{0}_httparchive_{1}.json'.format(self.prefix, table))
-                payload = stdlib_json.dumps(rows, indent=2, ensure_ascii=False)
-                if sys.version_info >= (3, 0):
-                    payload = payload.encode('utf-8', 'surrogatepass').decode('utf-8', 'replace')
-                with open(out_path, 'wt', encoding='utf-8') as f_out:
-                    f_out.write(payload)
+            if getattr(self.options, 'testoutdir', None) or not getattr(self.options, 'local_cli', False):
+                for table, rows in tables.items():
+                    out_path = os.path.join(self.task['dir'], '{0}_httparchive_{1}.json'.format(self.prefix, table))
+                    payload = stdlib_json.dumps(rows, indent=2, ensure_ascii=False)
+                    if sys.version_info >= (3, 0):
+                        payload = payload.encode('utf-8', 'surrogatepass').decode('utf-8', 'replace')
+                    with open(out_path, 'wt', encoding='utf-8') as f_out:
+                        f_out.write(payload)
             self.httparchive_summary = {
                 'pages': tables['pages'],
                 'requests_count': len(tables['requests']),
