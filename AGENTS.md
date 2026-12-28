@@ -46,7 +46,7 @@ Run commands with `.venv/bin/python ...` (or `source .venv/bin/activate` first).
 
 Passing `--testurl` or `--testspec` without `--server`, `--pubsub`, or `--beanstalk` enables **local CLI mode** (`options.local_cli = True`):
 
-- **Defaults:** `--shaper chrome` (DevTools throttling with `SocketLayerNetworkThrottling` enabled on Chrome 160+; or `--shaper none` when `--nothrottle` is passed), `--screenrecording`, `--noidle`, `--healthcheckport 0`, and `--browser Chrome` (or `browser` from `--testspec`).
+- **Defaults:** `--shaper chrome` (DevTools throttling with `SocketLayerNetworkThrottling` enabled on Chrome 160+; or `--shaper none` when `--nothrottle` is passed), `--screenrecording`, `--noidle`, `--healthcheckport 0`, `--browser Chrome` (or `browser` from `--testspec`), and `discard_test_archive=True` when `--testoutdir` is not set.
 - **Cloud/queue isolation:** Strips `bq_datastore`, `bq_datastore_failures`, `gcs_test_archive`, `beanstalk_retry_queue`, `beanstalk_completed_queue`, `pubsub_retry_queue`, `pubsub_completed_queue`, `work_server`, `work_servers`, `profile_data`, and `gcs_har_upload.bucket`, so dumped production job JSON can be passed safely via `--testspec`.
 - **Host safety:** Skips `block_metadata()`, `sudo` commands (`flush_dns()`, `safaridriver --enable`, `chmod`/`chown` on `~/.config`, `apt`, Chrome managed policy, `/etc/hosts` and `nocoin/hosts.txt`), `xcrun simctl` when the requested browser is already found, and auto-`pip install` in `WPTAgent.requires()`. Terminates only the browser or Lighthouse process group it spawned (never runs global `kill_all` on Chrome, `ffmpeg`, or `node`).
 
@@ -54,11 +54,12 @@ Passing `--testurl` or `--testspec` without `--server`, `--pubsub`, or `--beanst
 
 - `--headless` — Launch Chrome with `--headless=new` and no display capture (replaces `HeadlessChrome/` with `Chrome/` in the default UA when `uastring` is unset; uses DevTools trace screenshots when `--noscreenrecording` is set).
 - `--screenrecording` / `--noscreenrecording` — Use Chrome DevTools `Page.startScreenRecording` (Chrome 153+, AV1 MP4, viewport target) instead of `ffmpeg` display capture or DevTools trace screenshots for desktop Chrome video. Enabled by default in local CLI mode (pass `--noscreenrecording` to opt out). Still uses `ffmpeg` (with AV1 decoding) in `visualmetrics.py` to extract frames; set `"keepvideo": 1` in `--testspec` to retain `{prefix}_video.mp4`.
-- `--httparchive [desktop|mobile]` — Emulate an HTTP Archive crawl job (`desktop` default; `mobile` emulates `360x512`, DPR `3`, and the Android Moto G4 UA with the installed Chrome version). Enables `--har` and writes `{prefix}_httparchive_{pages,requests,parsed_css}.json` locally without uploading to GCS or BigQuery.
+- `--httparchive [desktop|mobile]` — Emulate an HTTP Archive crawl job (`desktop` default; `mobile` emulates `360x512`, DPR `3`, and the Android Moto G4 UA with the installed Chrome version). Writes `{prefix}_httparchive_{pages,requests,parsed_css}.json` (and enables `--har` when `--testoutdir` is set without `--noarchive`) locally without uploading to GCS or BigQuery.
 - `--nothrottle` — Strip `bwIn`, `bwOut`, `latency`, `plr`, `shaperLimit`, `throttle_cpu`, `dtShaper`, and `lighthouseThrottle`, and bypass traffic shaping (including Lighthouse's profile).
 - `--nolighthouse` — Set `lighthouse: 0` (otherwise skipped with a warning if `lighthouse` is not in `PATH` during local CLI mode).
+- `--noarchive` — Enable `discard_test_archive=True` even when `--testoutdir` is passed (matching production behavior: `gzip_level=1`, skip Lighthouse HTML/trace/log, trace timeline, post-processed devtools rewrite, and HAR file write). When combined with `--testoutdir`, saves only `job.json` and any `{prefix}_httparchive_*.json` files. Enabled automatically in local CLI mode when `--testoutdir` is omitted.
 - `--testspec <file>` — JSON job definition; when combined with `--httparchive`, overrides fields on top of the emulated profile.
-- `--testoutdir <dir>` — Copy all raw result artifacts (`job.json`, `video_*`, `{prefix}_har.json.gz`, `{prefix}_page_data.json.gz`, `{prefix}_httparchive_*.json`, etc.) before `work/` is cleaned up.
+- `--testoutdir <dir>` — Copy all raw result artifacts (`job.json`, `video_*`, `{prefix}_har.json.gz`, `{prefix}_page_data.json.gz`, `{prefix}_httparchive_*.json`, etc.) before `work/` is cleaned up (or only `job.json` and `{prefix}_httparchive_*.json` when `--noarchive` is set).
 - `--testout json` — Print `{id, url, success, error, outdir, runs}` as JSON to `stdout`, redirecting Chrome, `visualmetrics.py`, and tracebacks to `stderr` so `stdout` can be piped to `jq`. Specify `--testoutdir` or `--testout`, or results will not be kept.
 
 ### Examples
