@@ -10,6 +10,7 @@ import io
 import logging
 import multiprocessing
 import os
+import platform
 import re
 import socket
 import struct
@@ -1696,6 +1697,37 @@ class DevTools(object):
         except Exception:
             logging.exception('Error running type command')
 
+    def _build_chrome_brands(self, main_version, full_version):
+        """Build Chromium-compatible GREASE brands and fullVersionList for a major version."""
+        try:
+            seed = max(int(main_version), 0)
+        except (TypeError, ValueError):
+            seed = 0
+        greasey_chars = (' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_')
+        greased_versions = ('8', '99', '24')
+        greasey_brand = 'Not{0}A{1}Brand'.format(
+            greasey_chars[seed % len(greasey_chars)],
+            greasey_chars[(seed + 1) % len(greasey_chars)])
+        greasey_version = greased_versions[seed % len(greased_versions)]
+        orders = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))
+        order = orders[seed % len(orders)]
+        raw_brands = [
+            {'brand': greasey_brand, 'version': greasey_version},
+            {'brand': 'Chromium', 'version': str(main_version)},
+            {'brand': 'Google Chrome', 'version': str(main_version)},
+        ]
+        raw_full = [
+            {'brand': greasey_brand, 'version': greasey_version + '.0.0.0'},
+            {'brand': 'Chromium', 'version': str(full_version)},
+            {'brand': 'Google Chrome', 'version': str(full_version)},
+        ]
+        brands = [None, None, None]
+        full_list = [None, None, None]
+        for idx, dest in enumerate(order):
+            brands[dest] = raw_brands[idx]
+            full_list[dest] = raw_full[idx]
+        return brands, full_list
+
     def enable_target(self, target_id=None):
         """Hook up the necessary network (or other) events for the given target"""
         try:
@@ -1724,31 +1756,52 @@ class DevTools(object):
                     if match:
                         browser_version = match.group(1)
                     full_version = browser_version
-                    main_version = str(int(re.search(r'\d+', browser_version).group()))
+                    job_full_version = self.job.get('browser_full_version')
+                    if not self.is_ios and not self.is_webkit and job_full_version and \
+                            re.match(r'^\d+\.0\.0\.0$', browser_version):
+                        ua_major = browser_version.split('.', 1)[0]
+                        job_major = str(job_full_version).split('.', 1)[0]
+                        if ua_major == job_major:
+                            full_version = str(job_full_version)
+                    main_version = str(int(re.search(r'\d+', full_version).group()))
                 except Exception:
                     logging.exception('Error extracting browser version')
+                brands, full_version_list = self._build_chrome_brands(main_version, full_version)
                 metadata = {
-                    'brands': [
-                        {'brand': ' Not A;Brand', 'version': '99'},
-                        {'brand': 'Chromium', 'version': main_version},
-                        {'brand': 'Google Chrome', 'version': main_version}
-                    ],
-                    'fullVersionList': [
-                        {'brand': ' Not A;Brand', 'version': '99'},
-                        {'brand': 'Chromium', 'version': full_version},
-                        {'brand': 'Google Chrome', 'version': full_version}
-                    ],
+                    'brands': brands,
+                    'fullVersionList': full_version_list,
+                    'fullVersion': full_version,
                     'platform': 'Unknown',
                     'platformVersion': '0',
-                    'architecture': 'x86',
-                    'model': 'Model',
-                    'mobile': bool('mobile' in self.job and self.job['mobile'])
+                    'architecture': 'arm' if platform.machine().lower() in ('aarch64', 'arm64') else 'x86',
+                    'bitness': '64',
+                    'model': '',
+                    'mobile': bool('mobile' in self.job and self.job['mobile']),
+                    'wow64': False
                     }
+                override = {'userAgent': self.job['user_agent_string'], 'userAgentMetadata': metadata}
                 try:
                     if ua.find('Android') >= 0:
                         metadata['platform'] = 'Android'
-                        metadata['platformVersion'] = '10'
-                        metadata['architecture'] = 'arm'
+                        if 'Mobile' in ua:
+                            metadata['mobile'] = True
+                        metadata['architecture'] = ''
+                        metadata['bitness'] = ''
+                        if self.job.get('ua_platform_version'):
+                            metadata['platformVersion'] = str(self.job['ua_platform_version'])
+                        elif '; K)' in ua:
+                            metadata['platformVersion'] = '14.0.0'
+                        else:
+                            ver_match = re.search(r'Android\s+([0-9.]+)', ua)
+                            metadata['platformVersion'] = ver_match.group(1) if ver_match else '14.0.0'
+                        if 'ua_model' in self.job and self.job['ua_model'] is not None:
+                            metadata['model'] = str(self.job['ua_model'])
+                        elif '; K)' in ua:
+                            metadata['model'] = ''
+                        else:
+                            model_match = re.search(r'Android\s+[0-9.]+;\s*([^;]+)\)\s+AppleWebKit', ua)
+                            metadata['model'] = model_match.group(1).strip() if model_match else ''
+                        override['platform'] = 'Linux armv81'
                     elif ua.find('iPhone') >= 0:
                         metadata['platform'] = 'iOS'
                         metadata['platformVersion'] = '15'
@@ -1766,13 +1819,15 @@ class DevTools(object):
                         metadata['platformVersion'] = '10'
                     elif ua.find('(Macintosh') >= 0:
                         metadata['platform'] = 'macOS'
-                    elif ua.find('(Linux') >= 0:
+                    elif ua.find('Linux') >= 0:
                         metadata['platform'] = 'Linux'
+                        metadata['platformVersion'] = ''
                     if self.options.android or self.is_ios:
                         metadata['mobile'] = True
+                    metadata['formFactors'] = ['Mobile'] if metadata['mobile'] else ['Desktop']
                 except Exception:
                     logging.exception('Error generating UA metadata')
-                self.send_command('Network.setUserAgentOverride', {'userAgent': self.job['user_agent_string'], 'userAgentMetadata': metadata}, target_id=target_id, wait=True)
+                self.send_command('Network.setUserAgentOverride', override, target_id=target_id, wait=True)
             if len(self.task['block']):
                 for block in self.task['block']:
                     self.send_command('Network.addBlockedURL', {'url': block}, target_id=target_id)
